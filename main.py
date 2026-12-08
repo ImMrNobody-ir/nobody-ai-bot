@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import csv
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from html import escape as esc
@@ -26,7 +28,10 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
     InputMediaPhoto,
+    InputTextMessageContent,
     Message,
     User,
 )
@@ -73,6 +78,8 @@ LOG_CHAT_ID = int(_log_raw) if _log_raw else ADMIN_ID
 HISTORY_LIMIT = 12   # تعداد پیام قبلی که به مدل داده می‌شود
 RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر عادی
 DAILY_CREDITS = int(os.getenv("DAILY_CREDITS", "10"))  # توکن روزانه‌ی هر کاربر عادی؛ هر پیام AI = ۱ توکن
+# مدل بینایی (اختیاری): وقتی پیام عکس داشته باشه، اول این مدل امتحان می‌شه
+VISION_MODEL = os.getenv("VISION_MODEL", "").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -363,6 +370,15 @@ def model_chain():
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
+def model_chain_for(msgs):
+    """اگه پیام عکس داشته باشه، اول مدل بینایی (VISION_MODEL) رو امتحان می‌کنه."""
+    chain = model_chain()
+    has_image = any(isinstance(m.get("content"), list) for m in msgs)
+    if has_image and VISION_MODEL:
+        return [VISION_MODEL] + [m for m in chain if m != VISION_MODEL]
+    return chain
+
+
 _http_client: httpx.AsyncClient | None = None
 
 
@@ -390,7 +406,7 @@ async def stream_round(messages, tools, ui):
     headers = {"Authorization": f"Bearer {AI_API_KEY}"}
     last_error = None
     async with _shared_http() as http:
-        for model in model_chain():
+        for model in model_chain_for(messages):
             payload = {"model": model, "messages": messages, "temperature": 0.8, "stream": True}
             if tools:
                 payload["tools"] = tools
@@ -759,6 +775,8 @@ def help_text():
         "• مثلاً بگو «ساعت ۲۰ یادم بنداز...» یا «یه یادداشت بذار...»\n"
         "• /tokens ← توکن‌های امروزت\n"
         "• عبارت ریاضی بفرست (مثلاً ۲۵×۱۸+۷۰۰) تا فوری و رایگان حسابش کنم\n"
+        "• عکس بفرست تا توضیحش بدم یا سؤالی درباره‌ش جواب بدم 🖼\n"
+        "• توی هر چتی @ربات سؤالت رو بنویس (حالت اینلاین)\n"
         "• /reset ← پاک کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -1089,19 +1107,57 @@ async def chat(message: Message, bot: Bot):
     text = message.text.strip()
     if text.startswith("/"):
         return
+    text = await group_filter(message, bot, text)
+    if text is None:
+        return
+    await handle_question(message, bot, text)
 
-    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
-    if is_group:
+
+@router.message(F.photo)
+async def photo_chat(message: Message, bot: Bot):
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+    caption = (message.caption or "").strip()
+    text = await group_filter(message, bot, caption, default=DEFAULT_IMAGE_QUESTION)
+    if text is None:
+        return
+    await handle_question(message, bot, text, photo=message.photo[-1])
+
+
+DEFAULT_IMAGE_QUESTION = "این عکس رو توضیح بده و اگه متنی توشه بخونش."
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+NO_VISION_TEXT = "⚠️ هیچ‌کدوم از مدل‌های فعلی عکس رو نفهمیدن. VISION_MODEL رو تنظیم کن یا یه مدل دیگه بذار."
+INLINE_TIMEOUT = 9  # تلگرام برای جواب حالت اینلاین وقت کمی می‌ده
+
+
+async def group_filter(message: Message, bot: Bot, text: str, default=None):
+    """توی گروه فقط وقتی جواب می‌دیم که منشن یا ریپلای به ربات باشه. متن تمیز شده رو برمی‌گردونه."""
+    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         mention = f"@{BOT_USERNAME}".lower()
         reply_to = message.reply_to_message
         replied = bool(reply_to and reply_to.from_user and reply_to.from_user.id == bot.id)
         if mention not in text.lower() and not replied:
-            return
+            return None
         text = re.sub(re.escape(f"@{BOT_USERNAME}"), "", text, flags=re.IGNORECASE).strip()
-        if not text:
-            await message.reply("بگو چی می‌خوای 😒")
-            return
+    if not text:
+        if default is not None:
+            return default
+        await message.reply("بگو چی می‌خوای 😒")
+        return None
+    return text
 
+
+async def download_image(bot: Bot, photo) -> str:
+    """عکس رو از تلگرام می‌گیره و به صورت data URL برمی‌گردونه."""
+    buf = io.BytesIO()
+    await bot.download(photo, destination=buf)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+async def handle_question(message: Message, bot: Bot, text: str, photo=None):
+    """منطق مشترک پیام‌های متنی و عکس: بن، کانال، ریت‌لیمیت، ماشین‌حساب، توکن و جواب مدل."""
+    user = message.from_user
     upsert_user(user)
     row = get_user(user.id)
     if row["is_banned"] and not is_admin(user.id):
@@ -1116,17 +1172,24 @@ async def chat(message: Message, bot: Bot):
         await message.reply("یه کم آروم‌تر! حداکثر ۸ پیام در دقیقه 😤")
         return
 
-    # هر پیام AI یک توکن می‌خواد؛ سازنده نامحدوده
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+
     # عبارت ریاضی ساده رو بدون مدل و بدون توکن حساب می‌کنیم (فوری)
-    math = quick_math(text)
-    if math is not None:
-        result, ok = math
-        if ok:
-            await message.reply(f"🧮 <code>{esc(text)}</code> = <b>{esc(result)}</b>")
-        else:
-            await message.reply(f"⚠️ {esc(result)}")
+    if photo is None:
+        math = quick_math(text)
+        if math is not None:
+            result, ok = math
+            if ok:
+                await message.reply(f"🧮 <code>{esc(text)}</code> = <b>{esc(result)}</b>")
+            else:
+                await message.reply(f"⚠️ {esc(result)}")
+            return
+
+    if photo is not None and (photo.file_size or 0) > MAX_IMAGE_BYTES:
+        await message.reply("این عکس خیلی بزرگه. یه نسخه‌ی کوچک‌تر بفرست (حداکثر ۵ مگابایت).")
         return
 
+    # هر پیام AI یک توکن می‌خواد؛ سازنده نامحدوده
     kind = None
     if not is_admin(user.id):
         kind = spend_credit(user.id)
@@ -1139,11 +1202,26 @@ async def chat(message: Message, bot: Bot):
 
     key = chat_key(message.chat.id)
     speaker = f"{user.first_name}: " if is_group else ""
-    content = speaker + text
+    history_text = speaker + ("[عکس] " if photo is not None else "") + text
+
+    user_content = history_text
+    if photo is not None:
+        try:
+            image_url = await download_image(bot, photo)
+        except Exception:
+            log.exception("photo download failed")
+            if kind:
+                refund_credit(user.id, kind)
+            await message.reply("⚠️ عکس رو نتونستم بگیرم. دوباره بفرست.")
+            return
+        user_content = [
+            {"type": "text", "text": history_text},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
 
     msgs = [{"role": "system", "content": system_prompt_for(user.id)}]
     msgs += get_history(key)
-    msgs.append({"role": "user", "content": content})
+    msgs.append({"role": "user", "content": user_content})
 
     placeholder = await message.reply("⏳")
     ui = ReplyUI(placeholder)
@@ -1159,7 +1237,8 @@ async def chat(message: Message, bot: Bot):
         log.exception("agent failed")
         if kind:
             refund_credit(user.id, kind)
-        await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
+        err = NO_VISION_TEXT if photo is not None else "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن."
+        await safe_edit(placeholder, err)
         return
 
     answer = (answer or "").strip()
@@ -1169,11 +1248,97 @@ async def chat(message: Message, bot: Bot):
         await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره بپرس.")
         return
 
-    add_history(key, "user", content)
+    add_history(key, "user", history_text)
     add_history(key, "assistant", answer)
     db_run("UPDATE users SET msg_count = msg_count + 1 WHERE id=?", (user.id,))
-    fid = add_feedback(user.id, key, content, answer)
+    fid = add_feedback(user.id, key, history_text, answer)
     await ui.finish(answer, feedback_kb(fid))
+
+
+class NullUI:
+    """برای جواب‌های بی‌صدا (حالت اینلاین): متن رو جایی نشون نمی‌ده."""
+    shown = False
+
+    async def text(self, piece):
+        pass
+
+    async def status(self, s):
+        pass
+
+
+def _article(title: str, description: str, text: str):
+    # متن اینلاین بدون HTML فرستاده می‌شه
+    return InlineQueryResultArticle(
+        id=uuid.uuid4().hex,
+        title=title[:64],
+        description=description[:100],
+        input_message_content=InputTextMessageContent(message_text=text[:4000]),
+    )
+
+
+@router.inline_query()
+async def inline_answer(q: InlineQuery, bot: Bot):
+    """حالت اینلاین: توی هر چتی @ربات سؤال رو بنویسه و جواب همون‌جا میاد."""
+    user = q.from_user
+    query = (q.query or "").strip()
+    if not query:
+        await q.answer([], cache_time=5, is_personal=True,
+                       switch_pm_text="💬 سؤالت رو بنویس", switch_pm_parameter="inline")
+        return
+
+    upsert_user(user)
+    row = get_user(user.id)
+    if row["is_banned"] and not is_admin(user.id):
+        await q.answer([], cache_time=5, is_personal=True)
+        return
+
+    if not await is_channel_member(bot, user.id):
+        await q.answer([_article("🔒 اول عضو کانال شو", "بعد دوباره امتحان کن.",
+                                 "برای استفاده از ربات اول باید عضو کانال بشی.")],
+                       cache_time=5, is_personal=True)
+        return
+
+    math = quick_math(query)
+    if math is not None:
+        result, ok = math
+        out = f"{query} = {result}" if ok else result
+        await q.answer([_article("🧮 " + out, "نتیجه‌ی ماشین‌حساب", out)], cache_time=30, is_personal=True)
+        return
+
+    if not is_admin(user.id) and rate_limited(user.id):
+        await q.answer([_article("😤 یه کم آروم‌تر", "حداکثر ۸ پیام در دقیقه", "یه کم بعد دوباره امتحان کن.")],
+                       cache_time=5, is_personal=True)
+        return
+
+    kind = None
+    if not is_admin(user.id):
+        kind = spend_credit(user.id)
+        if kind is None:
+            await q.answer([_article("🪫 توکن امروزت تموم شده", f"فردا {DAILY_CREDITS} توکن می‌گیری",
+                                     "توکن امروزم تموم شده. فردا دوباره امتحان کن.")],
+                           cache_time=5, is_personal=True)
+            return
+
+    msgs = [
+        {"role": "system", "content": system_prompt_for(user.id)},
+        {"role": "user", "content": query},
+    ]
+    ctx = {"user_id": user.id, "chat_id": user.id, "is_admin": is_admin(user.id), "bot": bot}
+    answer = ""
+    try:
+        answer = (await asyncio.wait_for(run_agent(msgs, ctx, NullUI()), timeout=INLINE_TIMEOUT) or "").strip()
+    except Exception:
+        log.exception("inline answer failed")
+
+    if not answer:
+        if kind:
+            refund_credit(user.id, kind)
+        await q.answer([_article("⚠️ جواب نگرفتم", "یه کم بعد دوباره امتحان کن",
+                                 "⚠️ جوابی نگرفتم، یه کم بعد دوباره امتحان کن.")],
+                       cache_time=0, is_personal=True)
+        return
+
+    await q.answer([_article("🤖 " + answer[:60], answer[:100], answer)], cache_time=0, is_personal=True)
 
 
 # ---------- اجرا ----------
