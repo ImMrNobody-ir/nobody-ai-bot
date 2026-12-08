@@ -31,6 +31,21 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
+from tools import (
+    TEHRAN,
+    TOOL_LABELS,
+    cancel_pending,
+    confirm_pending,
+    db_exec,
+    db_run,
+    do_broadcast,
+    get_tool_schemas,
+    init_tools_db,
+    reminder_loop,
+    run_tool,
+    set_banned,
+)
+
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -57,6 +72,7 @@ HISTORY_LIMIT = 12   # تعداد پیام قبلی که به مدل داده م
 RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر عادی
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
+MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
 
 DEFAULT_PROMPT = (
     "تو یک دستیار هوش مصنوعی فارسی‌زبان در تلگرام هستی. "
@@ -69,6 +85,10 @@ ADMIN_PERSONA = (
 USER_PERSONA = (
     "کاربر فعلی یک کاربر عادی است. با او بی‌حوصله، کوتاه‌جواب و کمی طعنه‌آمیز "
     "و غرغرو باش؛ اما هرگز فحش نده و توهین شدید نکن. کمکش هم بکن، فقط با حال بد."
+)
+TOOL_RULES = (
+    "ابزار داری و می‌تونی ازشون استفاده کنی. فقط وقتی لازمه استفاده کن؛ "
+    "برای سوال‌های عادی مستقیم جواب بده. اگه نتیجه‌ی ابزار خطا داد، صادقانه بگو."
 )
 
 ADMIN_HOME = (
@@ -97,32 +117,6 @@ router = Router()
 
 
 # ---------- دیتابیس ----------
-def db_run(sql, args=(), fetch=None):
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        cur = conn.execute(sql, args)
-        conn.commit()
-        if fetch == "one":
-            return cur.fetchone()
-        if fetch == "all":
-            return cur.fetchall()
-        return cur.lastrowid
-    finally:
-        conn.close()
-
-
-def db_exec(sql, args=()):
-    """برای UPDATE/DELETE؛ تعداد ردیف‌های تغییرکرده رو برمی‌گردونه."""
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.execute(sql, args)
-        conn.commit()
-        return cur.rowcount
-    finally:
-        conn.close()
-
-
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.executescript(
@@ -160,6 +154,7 @@ def init_db():
     )
     conn.commit()
     conn.close()
+    init_tools_db()
 
 
 def get_setting(key, default):
@@ -194,28 +189,24 @@ def get_user(uid):
     return db_run("SELECT * FROM users WHERE id=?", (uid,), "one")
 
 
-def set_banned(uid, value):
-    db_run("UPDATE users SET is_banned=? WHERE id=?", (value, uid))
-
-
-def add_history(chat_key, role, content):
+def add_history(chat_key_value, role, content):
     db_run(
         "INSERT INTO history(chat_key, role, content) VALUES(?, ?, ?)",
-        (chat_key, role, content),
+        (chat_key_value, role, content),
     )
 
 
-def get_history(chat_key):
+def get_history(chat_key_value):
     rows = db_run(
         "SELECT role, content FROM history WHERE chat_key=? ORDER BY id DESC LIMIT ?",
-        (chat_key, HISTORY_LIMIT),
+        (chat_key_value, HISTORY_LIMIT),
         "all",
     )
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
-def clear_history(chat_key):
-    db_run("DELETE FROM history WHERE chat_key=?", (chat_key,))
+def clear_history(chat_key_value):
+    db_run("DELETE FROM history WHERE chat_key=?", (chat_key_value,))
 
 
 def add_feedback(user_id, chat_key_value, question, answer):
@@ -251,7 +242,11 @@ def rate_limited(uid):
 def system_prompt_for(uid):
     base = get_setting("system_prompt", DEFAULT_PROMPT)
     persona = ADMIN_PERSONA if is_admin(uid) else USER_PERSONA
-    return f"{base}\n\n{persona}"
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d %H:%M")
+    extra = ""
+    if not is_admin(uid):
+        extra = "اگه این کاربر درخواست مدیریتی داد (بن، پیام همگانی، آمار و...)، بگو که فقط سازنده می‌تونه انجامش بده.\n"
+    return f"{base}\n\n{persona}\n\n{TOOL_RULES}\n{extra}زمان فعلی (تهران): {now}"
 
 
 # ---------- لاگ زنده برای سازنده ----------
@@ -281,30 +276,28 @@ def log_banned_attempt(user: User):
     admin_log(f"کاربر مسدودشده پیام داد: {user.first_name or ''} ({user.id})")
 
 
-# ---------- هوش مصنوعی (استریم + fallback) ----------
+# ---------- هوش مصنوعی: استریم + ابزار + fallback ----------
 def model_chain():
     """لیست مدل‌ها به ترتیب اولویت (از تنظیم پنل یا از .env)."""
     raw = get_setting("model", AI_MODEL)
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
-async def stream_ai(messages):
+async def stream_round(messages, tools, ui):
     """
-    تکه‌تکه جواب رو برمی‌گردونه (async generator).
-    اگه مدلی قبل از اولین تکه خطا بده یا جواب خالی بده، سراغ مدل بعدی می‌ره.
-    اگه وسط جواب خطا بده، همون بخش رو نگه می‌داره و تمام می‌کنه.
+    یک دور درخواست به مدل. متن رو زنده به ui می‌ده و (متن، درخواست_ابزارها) برمی‌گردونه.
+    اگه مدلی قبل از نشون دادن متن خطا بده یا خالی جواب بده، سراغ مدل بعدی می‌ره.
     """
     headers = {"Authorization": f"Bearer {AI_API_KEY}"}
     last_error = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as http:
         for model in model_chain():
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": 0.8,
-                "stream": True,
-            }
-            started = False
+            payload = {"model": model, "messages": messages, "temperature": 0.8, "stream": True}
+            if tools:
+                payload["tools"] = tools
+            parts: list[str] = []
+            tool_acc: dict[int, dict] = {}
+            shown = False
             try:
                 async with http.stream(
                     "POST", f"{AI_BASE_URL}/chat/completions", json=payload, headers=headers
@@ -325,25 +318,109 @@ async def stream_ai(messages):
                         choices = obj.get("choices") or []
                         if not choices:
                             continue
-                        piece = (choices[0].get("delta") or {}).get("content") or ""
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content") or ""
                         if piece:
-                            started = True
-                            yield piece
+                            parts.append(piece)
+                            shown = True
+                            await ui.text(piece)
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index", 0)
+                            slot = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["arguments"] += fn["arguments"]
             except Exception as e:
                 last_error = e
                 log.warning("model %s failed: %s", model, e)
-                if started:
-                    # جواب نیمه‌کاره رو نگه می‌داریم و مدل دیگه‌ای رو وسط جواب شروع نمی‌کنیم
+                if shown:
+                    # متن نیمه‌کاره دیده شده؛ وسطش مدل عوض نمی‌کنیم
                     admin_log(f"مدل {model} وسط جواب خطا داد: {str(e)[:300]}")
-                    return
+                    raise
                 admin_log(f"مدل {model} خطا داد: {str(e)[:300]}")
                 continue
-            if started:
-                return
+
+            content = "".join(parts)
+            calls = []
+            for idx in sorted(tool_acc):
+                v = tool_acc[idx]
+                if v["name"]:
+                    calls.append({
+                        "id": v["id"] or f"call_{idx}",
+                        "type": "function",
+                        "function": {"name": v["name"], "arguments": v["arguments"] or "{}"},
+                    })
+            if content or calls:
+                return content, calls
             last_error = ValueError(f"empty reply from {model}")
             admin_log(f"مدل {model} جواب خالی داد")
     admin_log("همه‌ی مدل‌ها شکست خوردن")
     raise RuntimeError("all models failed") from last_error
+
+
+async def run_agent(msgs, ctx, ui):
+    """حلقه‌ی ایجنت: مدل ابزار می‌خواد، ما اجرا می‌کنیم، نتیجه رو می‌فرستیم، تا جواب نهایی."""
+    schemas = get_tool_schemas(ctx["is_admin"])
+    for _ in range(MAX_STEPS):
+        try:
+            content, calls = await stream_round(msgs, schemas, ui)
+        except RuntimeError:
+            if not schemas or ui.shown:
+                raise
+            # بعضی مدل‌ها ابزار رو پشتیبانی نمی‌کنن؛ بدون ابزار دوباره امتحان کن
+            schemas = None
+            content, calls = await stream_round(msgs, None, ui)
+
+        if not calls:
+            return content
+
+        msgs.append({"role": "assistant", "content": content or None, "tool_calls": calls})
+        for call in calls:
+            name = call["function"]["name"]
+            try:
+                args = json.loads(call["function"]["arguments"] or "{}")
+            except ValueError:
+                args = {}
+            await ui.status(f"🔧 {TOOL_LABELS.get(name, name)}…")
+            try:
+                result = await run_tool(name, args, ctx)
+            except Exception as e:
+                log.exception("tool %s failed", name)
+                result = f"خطا در اجرای ابزار: {e}"
+            msgs.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)[:6000]})
+
+    # سقف دور ابزار رسیده: جواب نهایی بدون ابزار
+    content, _ = await stream_round(msgs, None, ui)
+    return content
+
+
+class ReplyUI:
+    """نمایش زنده‌ی جواب توی یک پیام. پیام وضعیت ابزار هم همین‌جا نشون داده می‌شه."""
+
+    def __init__(self, msg: Message):
+        self.msg = msg
+        self.buf: list[str] = []
+        self.last = 0.0
+        self.shown = False
+
+    async def text(self, piece):
+        self.buf.append(piece)
+        self.shown = True
+        if time.monotonic() - self.last > 1.2:
+            self.last = time.monotonic()
+            await safe_edit(self.msg, esc("".join(self.buf)[:2800]))
+
+    async def status(self, s):
+        self.buf = []
+        self.last = 0.0
+        await safe_edit(self.msg, s)
+
+    async def finish(self, text, markup=None):
+        await safe_edit(self.msg, esc(text[:2800]), markup)
 
 
 # ---------- کانال اجباری ----------
@@ -550,6 +627,7 @@ def help_text():
         "📌 <b>راهنما</b>\n\n"
         "• توی پیوی هر سوالی بپرس\n"
         f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا روی پیامم ریپلای بزن\n"
+        "• مثلاً بگو «ساعت ۲۰ یادم بنداز...» یا «یه یادداشت بذار...»\n"
         "• /reset ← پاک کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -593,19 +671,6 @@ async def show_user(cb: CallbackQuery, uid: int):
         f"وضعیت: {status}"
     )
     await edit_screen(cb, text, user_kb(uid, bool(u["is_banned"])), photo=photo)
-
-
-async def do_broadcast(bot: Bot, text: str):
-    rows = db_run("SELECT id FROM users WHERE is_banned=0", fetch="all")
-    ok = fail = 0
-    for r in rows:
-        try:
-            await bot.send_message(r["id"], esc(text))
-            ok += 1
-        except Exception:
-            fail += 1
-        await asyncio.sleep(0.05)  # جلوگیری از محدودیت تلگرام
-    return ok, fail
 
 
 # ---------- دستورات ----------
@@ -780,6 +845,22 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.answer("⏳ در حال ساخت بک‌آپ…")
         await send_backup(bot, cb.from_user.id)
 
+    elif action == "ok":
+        result = await confirm_pending(bot, int(arg))
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await cb.message.answer(result)
+
+    elif action == "no":
+        cancel_pending(int(arg))
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await cb.message.answer("❌ لغو شد.")
+
     elif action == "broadcast":
         await state.set_state(Admin.broadcast)
         await cb.message.answer("متن پیام همگانی رو بفرست ✍️ (بعدش ازت تأیید می‌گیرم)")
@@ -820,7 +901,7 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.delete()
 
 
-# ---------- چت با هوش مصنوعی (پیوی و گروه) ----------
+# ---------- چت با ایجنت (پیوی و گروه) ----------
 @router.message(F.text)
 async def chat(message: Message, bot: Bot):
     user = message.from_user
@@ -865,22 +946,22 @@ async def chat(message: Message, bot: Bot):
     msgs += get_history(key)
     msgs.append({"role": "user", "content": content})
 
-    # پیام اولیه، بعد با استریم ویرایش می‌شه
     placeholder = await message.reply("⏳")
-    parts: list[str] = []
-    last_edit = 0.0
+    ui = ReplyUI(placeholder)
+    ctx = {
+        "user_id": user.id,
+        "chat_id": message.chat.id,
+        "is_admin": is_admin(user.id),
+        "bot": bot,
+    }
     try:
-        async for piece in stream_ai(msgs):
-            parts.append(piece)
-            if time.monotonic() - last_edit > 1.2:
-                await safe_edit(placeholder, esc("".join(parts)[:3000]))
-                last_edit = time.monotonic()
+        answer = await run_agent(msgs, ctx, ui)
     except Exception:
-        log.exception("AI request failed")
+        log.exception("agent failed")
         await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
         return
 
-    answer = "".join(parts).strip()
+    answer = (answer or "").strip()
     if not answer:
         await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره بپرس.")
         return
@@ -889,7 +970,7 @@ async def chat(message: Message, bot: Bot):
     add_history(key, "assistant", answer)
     db_run("UPDATE users SET msg_count = msg_count + 1 WHERE id=?", (user.id,))
     fid = add_feedback(user.id, key, content, answer)
-    await safe_edit(placeholder, esc(answer[:3000]), feedback_kb(fid))
+    await ui.finish(answer, feedback_kb(fid))
 
 
 # ---------- اجرا ----------
@@ -901,6 +982,7 @@ async def main():
     BOT_USERNAME = me.username or ""
 
     asyncio.create_task(backup_loop(BOT))
+    asyncio.create_task(reminder_loop(BOT))
     admin_log("ربات روشن شد ✅")
 
     dp = Dispatcher(storage=MemoryStorage())
