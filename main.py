@@ -70,6 +70,7 @@ LOG_CHAT_ID = int(_log_raw) if _log_raw else ADMIN_ID
 
 HISTORY_LIMIT = 12   # تعداد پیام قبلی که به مدل داده می‌شود
 RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر عادی
+DAILY_CREDITS = int(os.getenv("DAILY_CREDITS", "10"))  # توکن روزانه‌ی هر کاربر عادی؛ هر پیام AI = ۱ توکن
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -98,7 +99,8 @@ ADMIN_HOME = (
 USER_WELCOME = (
     "سلام {name} 👋\n"
     "من یه دستیار هوش مصنوعی‌ام. هر سوالی داری بپرس.\n"
-    "توی گروه هم منشنم کن یا روی پیامم ریپلای بزن (اگه حوصله داشته باشم 😏)."
+    "توی گروه هم منشنم کن یا روی پیامم ریپلای بزن (اگه حوصله داشته باشم 😏).\n"
+    "🎟 هر روز {daily} توکن داری؛ هر پیام = ۱ توکن (با /tokens ببینش)."
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
 
@@ -111,6 +113,7 @@ class Admin(StatesGroup):
     dm = State()
     prompt = State()
     model = State()
+    gift = State()
 
 
 router = Router()
@@ -154,6 +157,7 @@ def init_db():
     )
     conn.commit()
     conn.close()
+    migrate_credits()
     init_tools_db()
 
 
@@ -218,6 +222,68 @@ def add_feedback(user_id, chat_key_value, question, answer):
 
 def chat_key(chat_id):
     return f"chat{chat_id}"
+
+
+# ---------- توکن روزانه ----------
+def migrate_credits():
+    """ستون‌های توکن رو به دیتابیس قبلی هم اضافه می‌کنه."""
+    conn = sqlite3.connect(DB_PATH)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    for name, ddl in (("daily_left", "INTEGER DEFAULT 0"),
+                      ("bonus", "INTEGER DEFAULT 0"),
+                      ("credits_day", "TEXT")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+    conn.commit()
+    conn.close()
+
+
+def today_tehran():
+    return datetime.now(TEHRAN).strftime("%Y-%m-%d")
+
+
+def ensure_credits(uid):
+    """اگه امروز (به وقت تهران) هنوز ریست نشده، توکن روزانه رو پر می‌کنه."""
+    row = db_run("SELECT credits_day FROM users WHERE id=?", (uid,), "one")
+    if row and row["credits_day"] != today_tehran():
+        db_exec(
+            "UPDATE users SET daily_left=?, credits_day=? WHERE id=?",
+            (DAILY_CREDITS, today_tehran(), uid),
+        )
+
+
+def credits_info(uid):
+    ensure_credits(uid)
+    r = db_run("SELECT daily_left, bonus FROM users WHERE id=?", (uid,), "one")
+    return r["daily_left"], r["bonus"]
+
+
+def spend_credit(uid):
+    """یک توکن کم می‌کنه؛ اول توکن روزانه، بعد هدیه. برمی‌گردونه کدوم خرج شد یا None."""
+    ensure_credits(uid)
+    if db_exec("UPDATE users SET daily_left=daily_left-1 WHERE id=? AND daily_left>0", (uid,)):
+        return "daily"
+    if db_exec("UPDATE users SET bonus=bonus-1 WHERE id=? AND bonus>0", (uid,)):
+        return "bonus"
+    return None
+
+
+def refund_credit(uid, kind):
+    """وقتی جواب نرسید، توکن برمی‌گرده."""
+    col = "daily_left" if kind == "daily" else "bonus"
+    db_exec(f"UPDATE users SET {col}={col}+1 WHERE id=?", (uid,))
+
+
+def credits_text(uid):
+    if is_admin(uid):
+        return "🎟 سازنده‌ی عزیز، توکنت بی‌نهایته ♾"
+    daily, bonus = credits_info(uid)
+    return (
+        "🎟 <b>توکن‌های تو</b>\n\n"
+        f"امروز: {daily} از {DAILY_CREDITS}\n"
+        f"هدیه: {bonus}\n\n"
+        "هر پیام AI یک توکن می‌خوره. هر روز ساعت ۰۰:۰۰ (تهران) توکن روزانه ریست می‌شه."
+    )
 
 
 # ---------- کمکی ----------
@@ -569,6 +635,7 @@ def back_kb():
 def user_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("❓ راهنما", "help", "primary"),
+        btn("🎟 توکن‌هام", "credits", "primary"),
         btn("🔄 ریست گفتگو", "reset", "danger"),
     ]])
 
@@ -597,6 +664,7 @@ def user_kb(uid, banned):
              "success" if banned else "danger")],
         [btn("🧹 پاک کردن تاریخچه", f"clearh:{uid}", "primary"),
          btn("💬 پیام مستقیم", f"dm:{uid}", "success")],
+        [btn("🎁 هدیه توکن", f"gift:{uid}", "success")],
         [btn("🔙 لیست کاربران", "users:0", "primary")],
     ])
 
@@ -628,6 +696,7 @@ def help_text():
         "• توی پیوی هر سوالی بپرس\n"
         f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا روی پیامم ریپلای بزن\n"
         "• مثلاً بگو «ساعت ۲۰ یادم بنداز...» یا «یه یادداشت بذار...»\n"
+        "• /tokens ← توکن‌های امروزت\n"
         "• /reset ← پاک کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -661,6 +730,7 @@ async def show_user(cb: CallbackQuery, uid: int):
         pass
     username = f"@{esc(u['username'])}" if u["username"] else "—"
     status = "🚫 مسدود" if u["is_banned"] else "✅ فعال"
+    daily, bonus = credits_info(uid)
     text = (
         f"👤 <b>{esc(u['first_name'] or '')}</b>\n\n"
         f"🆔 <code>{u['id']}</code>\n"
@@ -668,6 +738,7 @@ async def show_user(cb: CallbackQuery, uid: int):
         f"💬 تعداد پیام: {u['msg_count']}\n"
         f"📅 عضویت: {u['joined_at']}\n"
         f"👁 آخرین فعالیت: {u['last_seen']}\n"
+        f"🎟 توکن امروز: {daily} | هدیه: {bonus}\n"
         f"وضعیت: {status}"
     )
     await edit_screen(cb, text, user_kb(uid, bool(u["is_banned"])), photo=photo)
@@ -681,7 +752,7 @@ async def cmd_start(message: Message):
     if is_admin(message.from_user.id):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
-        await send_screen(message, USER_WELCOME.format(name=name), user_home_kb())
+        await send_screen(message, USER_WELCOME.format(name=name, daily=DAILY_CREDITS), user_home_kb())
 
 
 @router.message(Command("admin"))
@@ -714,6 +785,12 @@ async def cmd_help(message: Message):
     await message.answer(help_text())
 
 
+@router.message(Command("tokens"))
+async def cmd_tokens(message: Message):
+    upsert_user(message.from_user)
+    await message.answer(credits_text(message.from_user.id))
+
+
 # ---------- حالت‌های ادمین (FSM) ----------
 @router.message(Admin.broadcast, F.text)
 async def got_broadcast(message: Message, state: FSMContext):
@@ -736,6 +813,29 @@ async def got_dm(message: Message, state: FSMContext, bot: Bot):
     except Exception as e:
         await message.answer(f"❌ ارسال نشد: {esc(str(e))}")
     await state.clear()
+
+
+@router.message(Admin.gift, F.text)
+async def got_gift(message: Message, state: FSMContext, bot: Bot):
+    target = (await state.get_data()).get("target")
+    raw = message.text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    try:
+        n = int(raw)
+    except ValueError:
+        await message.answer("فقط عدد بفرست. دوباره بنویس یا /admin رو بزن.")
+        return
+    if n == 0 or abs(n) > 1000:
+        await message.answer("عدد باید بین ۱ تا ۱۰۰۰ (یا منفی) باشه.")
+        return
+    await state.clear()
+    db_exec("UPDATE users SET bonus=MAX(0, bonus+?) WHERE id=?", (n, target))
+    _, bonus = credits_info(target)
+    await message.answer(f"✅ {n:+d} توکن برای کاربر {target} ثبت شد. هدیه‌ی فعلیش: {bonus}")
+    if n > 0:
+        try:
+            await bot.send_message(target, f"🎁 سازنده {n} توکن هدیه بهت داد!")
+        except Exception:
+            pass
 
 
 @router.message(Admin.prompt, F.text)
@@ -767,6 +867,11 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if action == "help":
         await cb.answer()
         await cb.message.answer(help_text())
+        return
+
+    if action == "credits":
+        await cb.answer()
+        await cb.message.answer(credits_text(cb.from_user.id))
         return
 
     if action == "reset":
@@ -825,6 +930,13 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     elif action == "clearh":
         clear_history(chat_key(int(arg)))
         await cb.message.answer("🧹 تاریخچه‌ی این کاربر پاک شد.")
+
+    elif action == "gift":
+        await state.set_state(Admin.gift)
+        await state.update_data(target=int(arg))
+        await cb.message.answer(
+            "چند توکن هدیه بدم؟ یه عدد بفرست (مثلاً 5). عدد منفی هم بفرستی ازش کم می‌شه 🙂"
+        )
 
     elif action == "dm":
         await state.set_state(Admin.dm)
@@ -937,6 +1049,17 @@ async def chat(message: Message, bot: Bot):
         await message.reply("یه کم آروم‌تر! حداکثر ۸ پیام در دقیقه 😤")
         return
 
+    # هر پیام AI یک توکن می‌خواد؛ سازنده نامحدوده
+    kind = None
+    if not is_admin(user.id):
+        kind = spend_credit(user.id)
+        if kind is None:
+            await message.reply(
+                f"🪫 توکن امروزت تموم شد. فردا ساعت ۰۰:۰۰ (تهران) دوباره {DAILY_CREDITS} توکن می‌گیری.\n"
+                "با /tokens می‌تونی وضعیتت رو ببینی."
+            )
+            return
+
     key = chat_key(message.chat.id)
     speaker = f"{user.first_name}: " if is_group else ""
     content = speaker + text
@@ -958,11 +1081,15 @@ async def chat(message: Message, bot: Bot):
         answer = await run_agent(msgs, ctx, ui)
     except Exception:
         log.exception("agent failed")
+        if kind:
+            refund_credit(user.id, kind)
         await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
         return
 
     answer = (answer or "").strip()
     if not answer:
+        if kind:
+            refund_credit(user.id, kind)
         await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره بپرس.")
         return
 
