@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d0b1f"/>
+      <stop offset="100%" stop-color="#1b0b2e"/>
+    </linearGradient>
+    <radialGradient id="glowP" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#7c3aed" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowK" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#ec4899" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#f9a8d4"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#f472b6" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <circle cx="260" cy="260" r="360" fill="url(#glowP)"/>
+  <circle cx="1060" cy="420" r="340" fill="url(#glowK)"/>
+
+  <!-- کارت شیشه‌ای -->
+  <rect x="80" y="80" width="1120" height="480" rx="40" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.15" stroke-width="2"/>
+
+  <!-- آیکون ربات -->
+  <g transform="translate(240,320)">
+    <line x1="0" y1="-150" x2="0" y2="-200" stroke="#c4b5fd" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="0" cy="-205" r="14" fill="#f9a8d4"/>
+    <rect x="-130" y="-150" width="260" height="210" rx="50" fill="url(#face)"/>
+    <circle cx="-150" cy="-40" r="16" fill="#f9a8d4"/>
+    <circle cx="150" cy="-40" r="16" fill="#c4b5fd"/>
+    <circle cx="-60" cy="-70" r="26" fill="#0d0b1f"/>
+    <circle cx="60" cy="-70" r="26" fill="#0d0b1f"/>
+    <circle cx="-52" cy="-78" r="8" fill="#ffffff"/>
+    <circle cx="68" cy="-78" r="8" fill="#ffffff"/>
+    <rect x="-70" y="10" width="140" height="18" rx="9" fill="#0d0b1f"/>
+    <rect x="-110" y="80" width="220" height="2" fill="#ffffff" fill-opacity="0.25"/>
+  </g>
+
+  <!-- متن -->
+  <text x="560" y="300" font-family="Arial, Helvetica, sans-serif" font-size="128" font-weight="700" fill="url(#title)">nobody</text>
+  <text x="565" y="370" font-family="Arial, Helvetica, sans-serif" font-size="42" font-weight="400" fill="#d8b4fe" letter-spacing="4">AI ASSISTANT</text>
+  <rect x="565" y="405" width="180" height="4" rx="2" fill="#f472b6"/>
+  <text x="565" y="460" font-family="Arial, Helvetica, sans-serif" font-size="28" fill="#ffffff" fill-opacity="0.6">ask anything · private chat · groups</text>
+</svg>
