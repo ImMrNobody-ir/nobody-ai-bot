@@ -1,0 +1,554 @@
+"""ابزارهای ایجنت ربات: زمان، ماشین‌حساب، جستجو، خواندن لینک، یادداشت، یادآوری و مدیریت برای سازنده."""
+import ast
+import asyncio
+import ipaddress
+import json
+import logging
+import operator
+import os
+import re
+import socket
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from html import escape as esc
+from html import unescape
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from dotenv import load_dotenv
+
+load_dotenv()
+log = logging.getLogger("tools")
+
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+ADMIN_ID = int(os.environ["ADMIN_ID"])
+SEARCH_API_KEY = os.getenv("SEARCH_API_KEY", "").strip()
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
+
+MAX_NOTES = 200
+MAX_REMINDERS = 50
+MAX_PAGE_CHARS = 4000
+
+
+# ---------- دیتابیس ----------
+def db_run(sql, args=(), fetch=None):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.execute(sql, args)
+        conn.commit()
+        if fetch == "one":
+            return cur.fetchone()
+        if fetch == "all":
+            return cur.fetchall()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def db_exec(sql, args=()):
+    """برای UPDATE/DELETE؛ تعداد ردیف‌های تغییرکرده رو برمی‌گردونه."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(sql, args)
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def init_tools_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            content TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            chat_id INTEGER,
+            text TEXT,
+            due_at TEXT,
+            sent INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS pending (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action TEXT,
+            args TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def set_banned(uid, value):
+    db_run("UPDATE users SET is_banned=? WHERE id=?", (value, uid))
+
+
+async def do_broadcast(bot: Bot, text: str):
+    rows = db_run("SELECT id FROM users WHERE is_banned=0", fetch="all")
+    ok = fail = 0
+    for r in rows:
+        try:
+            await bot.send_message(r["id"], esc(text))
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    return ok, fail
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------- تأیید کارهای مدیریتی ----------
+def _confirm_kb(pid):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ تأیید", callback_data=f"ok:{pid}", style="success"),
+        InlineKeyboardButton(text="❌ لغو", callback_data=f"no:{pid}", style="danger"),
+    ]])
+
+
+async def request_confirmation(ctx, action, args, summary):
+    pid = db_run(
+        "INSERT INTO pending(action, args) VALUES(?, ?)",
+        (action, json.dumps(args, ensure_ascii=False)),
+    )
+    await ctx["bot"].send_message(
+        ctx["chat_id"], f"⚠️ <b>تأیید لازمه</b>\n\n{summary}", reply_markup=_confirm_kb(pid)
+    )
+    return "این کار منتظر تأیید سازنده‌ست و هنوز اجرا نشده. به کاربر بگو دکمه‌ی تأیید رو بزنه."
+
+
+async def execute_action(bot: Bot, action, args):
+    if action == "ban":
+        set_banned(args["user_id"], 1)
+        return f"کاربر {args['user_id']} مسدود شد."
+    if action == "broadcast":
+        ok, fail = await do_broadcast(bot, args["text"])
+        return f"پیام همگانی ارسال شد: ✅ {ok} | ❌ {fail}"
+    if action == "dm":
+        await bot.send_message(args["user_id"], f"📩 <b>پیام از سازنده:</b>\n\n{esc(args['text'])}")
+        return "پیام ارسال شد."
+    return "عمل ناشناخته."
+
+
+async def confirm_pending(bot: Bot, pid: int):
+    row = db_run("SELECT action, args FROM pending WHERE id=?", (pid,), "one")
+    if not row:
+        return "این درخواست پیدا نشد."
+    # اول وضعیت رو عوض می‌کنیم تا دوبار اجرا نشه
+    if db_exec("UPDATE pending SET status='done' WHERE id=? AND status='pending'", (pid,)) == 0:
+        return "این درخواست قبلاً انجام یا لغو شده."
+    try:
+        return await execute_action(bot, row["action"], json.loads(row["args"]))
+    except Exception as e:
+        log.exception("confirmed action failed")
+        return f"❌ اجرا نشد: {esc(str(e))}"
+
+
+def cancel_pending(pid: int):
+    db_exec("UPDATE pending SET status='cancelled' WHERE id=? AND status='pending'", (pid,))
+
+
+# ---------- ماشین‌حساب امن ----------
+_BIN = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UN = {ast.USub: operator.neg, ast.UAdd: operator.pos}
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٫", "0123456789.")
+
+
+def _ev(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN:
+        a, b = _ev(node.left), _ev(node.right)
+        if isinstance(node.op, ast.Pow) and abs(b) > 100:
+            raise ValueError("توان خیلی بزرگه")
+        return _BIN[type(node.op)](a, b)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UN:
+        return _UN[type(node.op)](_ev(node.operand))
+    raise ValueError("فقط عملیات ریاضی ساده پشتیبانی می‌شه")
+
+
+def calculate(expr: str):
+    expr = expr.translate(_DIGITS).replace("×", "*").replace("÷", "/").replace("^", "**")
+    return _ev(ast.parse(expr, mode="eval").body)
+
+
+# ---------- وب ----------
+def _is_public_url(url: str) -> bool:
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(p.hostname, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return False
+    return True
+
+
+def _html_to_text(html: str) -> str:
+    html = re.sub(r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", html)
+    html = re.sub(r"(?s)<!--.*?-->", " ", html)
+    text = re.sub(r"(?s)<[^>]+>", " ", html)
+    return re.sub(r"\s+", " ", unescape(text)).strip()
+
+
+async def read_page(url: str) -> str:
+    if not _is_public_url(url):
+        return "این لینک مجازه نیست (فقط لینک‌های عمومی http/https)."
+    async with httpx.AsyncClient(
+        timeout=15, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0"}
+    ) as http:
+        current = url
+        r = None
+        for _ in range(4):
+            r = await http.get(current)
+            if r.is_redirect and r.headers.get("location"):
+                nxt = urljoin(current, r.headers["location"])
+                if not _is_public_url(nxt):
+                    return "ریدایرکت به یه آدرس غیرمجاز بود."
+                current = nxt
+                continue
+            break
+    if r is None or r.status_code >= 400:
+        return f"صفحه باز نشد (کد {r.status_code if r else '?'})."
+    ctype = r.headers.get("content-type", "")
+    if not any(t in ctype for t in ("html", "text", "json")):
+        return "این لینک متن قابل خوندن نداره."
+    text = _html_to_text(r.text) if "html" in ctype else r.text
+    return text[:MAX_PAGE_CHARS] or "صفحه خالی بود."
+
+
+async def search_web(query: str) -> str:
+    if not SEARCH_API_KEY:
+        return "جستجوی وب فعال نیست (SEARCH_API_KEY تنظیم نشده)."
+    async with httpx.AsyncClient(timeout=20) as http:
+        r = await http.post(
+            "https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {SEARCH_API_KEY}"},
+            json={"query": query, "max_results": 5},
+        )
+        r.raise_for_status()
+    items = r.json().get("results", [])
+    lines = [f"- {it.get('title', '')} ({it.get('url', '')}): {(it.get('content') or '')[:300]}" for it in items]
+    return "\n".join(lines) or "نتیجه‌ای پیدا نشد."
+
+
+# ---------- هندلرهای ابزارهای عمومی ----------
+async def _get_time(args, ctx):
+    now = datetime.now(TEHRAN)
+    return f"{now:%Y-%m-%d %H:%M} (وقت تهران، UTC+03:30)"
+
+
+async def _calculate(args, ctx):
+    expr = str(args.get("expression", ""))[:200]
+    try:
+        return str(calculate(expr))
+    except Exception as e:
+        return f"محاسبه نشد: {e}"
+
+
+async def _search(args, ctx):
+    query = str(args.get("query", "")).strip()[:200]
+    if not query:
+        return "عبارت جستجو خالیه."
+    return await search_web(query)
+
+
+async def _read_url(args, ctx):
+    return await read_page(str(args.get("url", "")).strip())
+
+
+async def _save_note(args, ctx):
+    content = str(args.get("content", "")).strip()[:1000]
+    if not content:
+        return "متن یادداشت خالیه."
+    count = db_run("SELECT COUNT(*) AS c FROM notes WHERE user_id=?", (ctx["user_id"],), "one")["c"]
+    if count >= MAX_NOTES:
+        return "ظرف یادداشت‌ها پُره. یکی رو پاک کن."
+    nid = db_run("INSERT INTO notes(user_id, content) VALUES(?, ?)", (ctx["user_id"], content))
+    return f"یادداشت ذخیره شد (شماره {nid})."
+
+
+async def _list_notes(args, ctx):
+    like = f"%{args.get('query', '')}%"
+    rows = db_run(
+        "SELECT id, content FROM notes WHERE user_id=? AND content LIKE ? ORDER BY id DESC LIMIT 20",
+        (ctx["user_id"], like),
+        "all",
+    )
+    if not rows:
+        return "یادداشتی پیدا نشد."
+    return "\n".join(f"#{r['id']}: {r['content']}" for r in rows)
+
+
+async def _delete_note(args, ctx):
+    nid = _to_int(args.get("note_id"))
+    if nid is None:
+        return "شماره یادداشت معتبر نیست."
+    n = db_exec("DELETE FROM notes WHERE id=? AND user_id=?", (nid, ctx["user_id"]))
+    return "یادداشت حذف شد." if n else "همچین یادداشتی پیدا نشد."
+
+
+async def _set_reminder(args, ctx):
+    text = str(args.get("text", "")).strip()[:500]
+    at = str(args.get("at", "")).strip()
+    if not text:
+        return "متن یادآوری خالیه."
+    try:
+        local = datetime.strptime(at, "%Y-%m-%d %H:%M").replace(tzinfo=TEHRAN)
+    except ValueError:
+        return "فرمت زمان باید YYYY-MM-DD HH:MM و به وقت تهران باشه."
+    if local <= datetime.now(TEHRAN):
+        return "این زمان گذشته."
+    count = db_run("SELECT COUNT(*) AS c FROM reminders WHERE user_id=? AND sent=0", (ctx["user_id"],), "one")["c"]
+    if count >= MAX_REMINDERS:
+        return "تعداد یادآوری‌های فعالت زیاده. بعضی‌هاش که گذشتن خودشون ارسال می‌شن."
+    due_utc = local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    db_run(
+        "INSERT INTO reminders(user_id, chat_id, text, due_at) VALUES(?, ?, ?, ?)",
+        (ctx["user_id"], ctx["chat_id"], text, due_utc),
+    )
+    return f"یادآوری برای {local:%Y-%m-%d %H:%M} (تهران) ثبت شد."
+
+
+async def _list_reminders(args, ctx):
+    rows = db_run(
+        "SELECT text, due_at FROM reminders WHERE user_id=? AND sent=0 ORDER BY due_at LIMIT 20",
+        (ctx["user_id"],),
+        "all",
+    )
+    if not rows:
+        return "یادآوری فعالی نداری."
+    lines = []
+    for r in rows:
+        due = datetime.strptime(r["due_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        lines.append(f"{due.astimezone(TEHRAN):%Y-%m-%d %H:%M} — {r['text']}")
+    return "\n".join(lines)
+
+
+# ---------- هندلرهای ابزارهای سازنده ----------
+async def _admin_stats(args, ctx):
+    total = db_run("SELECT COUNT(*) AS c FROM users", fetch="one")["c"]
+    banned = db_run("SELECT COUNT(*) AS c FROM users WHERE is_banned=1", fetch="one")["c"]
+    msgs = db_run("SELECT COALESCE(SUM(msg_count),0) AS c FROM users", fetch="one")["c"]
+    up = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=1", fetch="one")["c"]
+    down = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=-1", fetch="one")["c"]
+    return (f"کاربرها: {total} | مسدود: {banned} | پیام‌های AI: {msgs} | "
+            f"👍 {up} | 👎 {down}")
+
+
+async def _admin_list_users(args, ctx):
+    like = f"%{args.get('query', '')}%"
+    rows = db_run(
+        "SELECT id, first_name, username, is_banned FROM users "
+        "WHERE CAST(id AS TEXT) LIKE ? OR first_name LIKE ? OR username LIKE ? "
+        "ORDER BY last_seen DESC LIMIT 20",
+        (like, like, like),
+        "all",
+    )
+    if not rows:
+        return "کاربری پیدا نشد."
+    return "\n".join(
+        f"{r['id']} | {r['first_name'] or ''} | @{r['username'] or '-'} | "
+        f"{'مسدود' if r['is_banned'] else 'فعال'}"
+        for r in rows
+    )
+
+
+async def _admin_ban(args, ctx):
+    uid = _to_int(args.get("user_id"))
+    if uid is None:
+        return "شناسه‌ی کاربر معتبر نیست."
+    if uid == ADMIN_ID:
+        return "سازنده رو نمی‌شه بن کرد 😂"
+    row = db_run("SELECT first_name FROM users WHERE id=?", (uid,), "one")
+    if not row:
+        return "کاربری با این شناسه پیدا نشد."
+    return await request_confirmation(
+        ctx, "ban", {"user_id": uid},
+        f"مسدود کردن <b>{esc(row['first_name'] or '')}</b> ({uid})؟",
+    )
+
+
+async def _admin_unban(args, ctx):
+    uid = _to_int(args.get("user_id"))
+    if uid is None:
+        return "شناسه‌ی کاربر معتبر نیست."
+    set_banned(uid, 0)
+    return f"کاربر {uid} آزاد شد."
+
+
+async def _admin_broadcast(args, ctx):
+    text = str(args.get("text", "")).strip()[:3000]
+    if not text:
+        return "متن پیام خالیه."
+    return await request_confirmation(
+        ctx, "broadcast", {"text": text},
+        f"📢 پیام همگانی به همه‌ی کاربران غیرمسدود:\n\n{esc(text[:500])}",
+    )
+
+
+async def _admin_send_dm(args, ctx):
+    uid = _to_int(args.get("user_id"))
+    text = str(args.get("text", "")).strip()[:3000]
+    if uid is None or not text:
+        return "شناسه‌ی کاربر یا متن پیام معتبر نیست."
+    return await request_confirmation(
+        ctx, "dm", {"user_id": uid, "text": text},
+        f"💬 پیام مستقیم به {uid}:\n\n{esc(text[:500])}",
+    )
+
+
+# ---------- ثبت ابزارها ----------
+def _tool(name, description, props=None, required=None):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": props or {}, "required": required or []},
+        },
+    }
+
+
+_STR = {"type": "string"}
+_INT = {"type": "integer"}
+
+PUBLIC_TOOLS = [
+    _tool("get_time", "Get the current date and time in Tehran (UTC+03:30)."),
+    _tool("calculate", "Evaluate a simple math expression (+ - * / ** % //).",
+          {"expression": _STR}, ["expression"]),
+    _tool("search_web", "Search the web for recent or factual information. Returns titles, URLs and snippets.",
+          {"query": _STR}, ["query"]),
+    _tool("read_url", "Fetch a public web page and return its readable text.",
+          {"url": _STR}, ["url"]),
+    _tool("save_note", "Save a personal note for the current user.",
+          {"content": _STR}, ["content"]),
+    _tool("list_notes", "List the current user's notes, optionally filtered by a keyword.",
+          {"query": _STR}),
+    _tool("delete_note", "Delete one of the current user's notes by its number.",
+          {"note_id": _INT}, ["note_id"]),
+    _tool("set_reminder", "Schedule a reminder message. 'at' is local Tehran time in format YYYY-MM-DD HH:MM.",
+          {"text": _STR, "at": _STR}, ["text", "at"]),
+    _tool("list_reminders", "List the current user's upcoming reminders."),
+]
+
+ADMIN_TOOLS = [
+    _tool("admin_stats", "Get bot statistics (only for the creator)."),
+    _tool("admin_list_users", "Search users by id, name or username (only for the creator).",
+          {"query": _STR}),
+    _tool("admin_ban_user", "Ban a user. Requires creator confirmation (only for the creator).",
+          {"user_id": _INT}, ["user_id"]),
+    _tool("admin_unban_user", "Unban a user (only for the creator).",
+          {"user_id": _INT}, ["user_id"]),
+    _tool("admin_broadcast", "Send a message to all non-banned users. Requires creator confirmation (only for the creator).",
+          {"text": _STR}, ["text"]),
+    _tool("admin_send_dm", "Send a direct message to one user. Requires creator confirmation (only for the creator).",
+          {"user_id": _INT, "text": _STR}, ["user_id", "text"]),
+]
+
+HANDLERS = {
+    "get_time": _get_time,
+    "calculate": _calculate,
+    "search_web": _search,
+    "read_url": _read_url,
+    "save_note": _save_note,
+    "list_notes": _list_notes,
+    "delete_note": _delete_note,
+    "set_reminder": _set_reminder,
+    "list_reminders": _list_reminders,
+    "admin_stats": _admin_stats,
+    "admin_list_users": _admin_list_users,
+    "admin_ban_user": _admin_ban,
+    "admin_unban_user": _admin_unban,
+    "admin_broadcast": _admin_broadcast,
+    "admin_send_dm": _admin_send_dm,
+}
+ADMIN_TOOL_NAMES = {t["function"]["name"] for t in ADMIN_TOOLS}
+
+TOOL_LABELS = {
+    "get_time": "بررسی ساعت",
+    "calculate": "محاسبه",
+    "search_web": "جستجو در وب",
+    "read_url": "خواندن لینک",
+    "save_note": "ذخیره یادداشت",
+    "list_notes": "جست‌وجوی یادداشت‌ها",
+    "delete_note": "حذف یادداشت",
+    "set_reminder": "ثبت یادآوری",
+    "list_reminders": "یادآوری‌ها",
+    "admin_stats": "آمار",
+    "admin_list_users": "جست‌وجوی کاربر",
+    "admin_ban_user": "مسدودسازی",
+    "admin_unban_user": "آزادسازی",
+    "admin_broadcast": "پیام همگانی",
+    "admin_send_dm": "پیام مستقیم",
+}
+
+
+def get_tool_schemas(is_admin_user: bool):
+    out = []
+    for t in PUBLIC_TOOLS:
+        if t["function"]["name"] == "search_web" and not SEARCH_API_KEY:
+            continue
+        out.append(t)
+    if is_admin_user:
+        out += ADMIN_TOOLS
+    return out
+
+
+async def run_tool(name, args, ctx):
+    if name in ADMIN_TOOL_NAMES and not ctx["is_admin"]:
+        return "این ابزار فقط برای سازنده‌ست."
+    handler = HANDLERS.get(name)
+    if handler is None:
+        return f"ابزار {name} وجود نداره."
+    return await handler(args, ctx)
+
+
+# ---------- ارسال یادآوری‌ها ----------
+async def reminder_loop(bot: Bot):
+    while True:
+        try:
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            rows = db_run(
+                "SELECT id, chat_id, text FROM reminders WHERE sent=0 AND due_at<=?",
+                (now_utc,),
+                "all",
+            )
+            for r in rows:
+                try:
+                    await bot.send_message(r["chat_id"], f"⏰ <b>یادآوری:</b>\n{esc(r['text'])}")
+                except Exception:
+                    log.exception("reminder send failed")
+                db_exec("UPDATE reminders SET sent=1 WHERE id=?", (r["id"],))
+        except Exception:
+            log.exception("reminder loop error")
+        await asyncio.sleep(30)
