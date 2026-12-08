@@ -62,7 +62,7 @@ AI_MODEL = os.getenv(
     "AI_MODEL",
     "deepseek-v4.1-flash-1017,claude-haiku-5.5,gpt-6.2-astra,gpt-6-luna,grok-4.7,glm-5.3-flash",
 )
-BANNER = os.getenv("BANNER", "banner.jpg")  # مسیر فایل یا لینک عکس
+BANNER = os.getenv("BANNER", "banner.png")  # مسیر فایل یا لینک عکس
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 # کانال اجباری (مثلاً @mychannel). خالی باشه یعنی غیرفعال
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "").strip()
@@ -596,11 +596,19 @@ def users_csv() -> bytes:
 
 
 # ---------- ساخت‌وساز UI ----------
+BASE_DIR = Path(__file__).resolve().parent
+
+
 def banner_input():
+    """بنر منو: اول مسیر تنظیم‌شده، بعد چند اسم رایج کنار main.py. اگه نبود None."""
     if BANNER.startswith("http"):
         return BANNER
-    if Path(BANNER).exists():
-        return FSInputFile(BANNER)
+    for cand in (BANNER, "banner.png", "banner.jpg", "banner.webp"):
+        p = Path(cand)
+        if not p.is_absolute():
+            p = BASE_DIR / cand
+        if p.is_file():
+            return FSInputFile(p)
     return None
 
 
@@ -1179,6 +1187,8 @@ async def main():
     asyncio.create_task(backup_loop(BOT))
     asyncio.create_task(reminder_loop(BOT))
     admin_log("ربات روشن شد ✅")
+    if banner_input() is None:
+        admin_log(f"⚠️ فایل بنر پیدا نشد (BANNER={BANNER}). کنار main.py باید banner.png باشه.")
 
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
