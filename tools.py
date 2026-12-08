@@ -196,6 +196,52 @@ def calculate(expr: str):
     return _ev(ast.parse(expr, mode="eval").body)
 
 
+# ---------- ماشین‌حساب سریع (بدون مدل، رایگان) ----------
+_MATH_PREFIX = re.compile(r"^(?:حساب\s*کن|محاسبه\s*کن|محاسبه|calc)\s*[:：]?\s*", re.IGNORECASE)
+_MATH_CHARS = re.compile(r"^[0-9۰-۹٠-٩\s.+\-*/%()^×÷٫]+$")
+
+
+def format_number(x):
+    """عدد رو خوانا می‌کنه: جداکننده‌ی هزارگان و حذف اعشار اضافه."""
+    if isinstance(x, float):
+        if x != x or x in (float("inf"), float("-inf")):
+            return str(x)
+        s = f"{x:.10g}"
+    else:
+        s = str(x)
+    neg = s.startswith("-")
+    s = s.lstrip("-")
+    if "e" in s or "E" in s:
+        return ("-" if neg else "") + s
+    ip, _, fp = s.partition(".")
+    if ip.isdigit():
+        ip = f"{int(ip):,}"
+    return ("-" if neg else "") + ip + (("." + fp) if fp else "")
+
+
+def quick_math(text: str):
+    """
+    اگه پیام یه عبارت ریاضی باشه، همین‌جا حسابش می‌کنه و (نتیجه، موفق) برمی‌گردونه.
+    اگه ریاضی نبود، None برمی‌گردونه تا به مدل سپرده بشه.
+    """
+    t = text.strip()
+    explicit = bool(_MATH_PREFIX.match(t)) or t.endswith(("=", "؟", "?"))
+    t = _MATH_PREFIX.sub("", t, count=1).strip().rstrip("=؟? ").strip()
+    if not t or not _MATH_CHARS.match(t) or not re.search(r"\d", t):
+        return None
+    # خط تیره به تنهایی ریاضی حساب نمی‌شه (مثلاً تاریخ 2024-01-01)
+    if not explicit and not re.search(r"[+*/%^×÷]", t):
+        return None
+    try:
+        return format_number(calculate(t)), True
+    except ZeroDivisionError:
+        return "تقسیم بر صفر! 😒", False
+    except ValueError as e:
+        return f"محاسبه نشد: {e}", False
+    except Exception:
+        return ("این عبارت رو نمی‌تونم حساب کنم.", False) if explicit else None
+
+
 # ---------- وب ----------
 def _is_public_url(url: str) -> bool:
     p = urlparse(url)
@@ -221,7 +267,7 @@ def _html_to_text(html: str) -> str:
 
 
 async def read_page(url: str) -> str:
-    if not _is_public_url(url):
+    if not await asyncio.to_thread(_is_public_url, url):
         return "این لینک مجازه نیست (فقط لینک‌های عمومی http/https)."
     async with httpx.AsyncClient(
         timeout=15, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0"}
@@ -232,7 +278,7 @@ async def read_page(url: str) -> str:
             r = await http.get(current)
             if r.is_redirect and r.headers.get("location"):
                 nxt = urljoin(current, r.headers["location"])
-                if not _is_public_url(nxt):
+                if not await asyncio.to_thread(_is_public_url, nxt):
                     return "ریدایرکت به یه آدرس غیرمجاز بود."
                 current = nxt
                 continue
@@ -270,7 +316,7 @@ async def _get_time(args, ctx):
 async def _calculate(args, ctx):
     expr = str(args.get("expression", ""))[:200]
     try:
-        return str(calculate(expr))
+        return format_number(calculate(expr))
     except Exception as e:
         return f"محاسبه نشد: {e}"
 
