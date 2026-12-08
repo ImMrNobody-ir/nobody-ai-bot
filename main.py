@@ -1,9 +1,13 @@
 import asyncio
+import csv
+import io
+import json
 import logging
 import os
 import re
 import sqlite3
 import time
+from datetime import datetime
 from html import escape as esc
 from pathlib import Path
 
@@ -16,6 +20,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -42,10 +47,16 @@ AI_MODEL = os.getenv(
 )
 BANNER = os.getenv("BANNER", "banner.jpg")  # مسیر فایل یا لینک عکس
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+# کانال اجباری (مثلاً @mychannel). خالی باشه یعنی غیرفعال
+FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "").strip()
+# چت لاگ زنده برای سازنده. خالی باشه، همون چت خصوصی سازنده
+_log_raw = os.getenv("LOG_CHAT_ID", "").strip()
+LOG_CHAT_ID = int(_log_raw) if _log_raw else ADMIN_ID
 
 HISTORY_LIMIT = 12   # تعداد پیام قبلی که به مدل داده می‌شود
 RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر عادی
 PAGE_SIZE = 6
+BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 
 DEFAULT_PROMPT = (
     "تو یک دستیار هوش مصنوعی فارسی‌زبان در تلگرام هستی. "
@@ -69,7 +80,9 @@ USER_WELCOME = (
     "من یه دستیار هوش مصنوعی‌ام. هر سوالی داری بپرس.\n"
     "توی گروه هم منشنم کن یا روی پیامم ریپلای بزن (اگه حوصله داشته باشم 😏)."
 )
+JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
 
+BOT = None            # بعد از اجرا مقداردهی می‌شه
 BOT_USERNAME = ""
 
 
@@ -99,6 +112,17 @@ def db_run(sql, args=(), fetch=None):
         conn.close()
 
 
+def db_exec(sql, args=()):
+    """برای UPDATE/DELETE؛ تعداد ردیف‌های تغییرکرده رو برمی‌گردونه."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(sql, args)
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.executescript(
@@ -122,6 +146,15 @@ def init_db():
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            chat_key TEXT,
+            question TEXT,
+            answer TEXT,
+            rating INTEGER,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         """
     )
@@ -185,6 +218,13 @@ def clear_history(chat_key):
     db_run("DELETE FROM history WHERE chat_key=?", (chat_key,))
 
 
+def add_feedback(user_id, chat_key_value, question, answer):
+    return db_run(
+        "INSERT INTO feedback(user_id, chat_key, question, answer) VALUES(?, ?, ?, ?)",
+        (user_id, chat_key_value, question, answer),
+    )
+
+
 def chat_key(chat_id):
     return f"chat{chat_id}"
 
@@ -214,33 +254,167 @@ def system_prompt_for(uid):
     return f"{base}\n\n{persona}"
 
 
+# ---------- لاگ زنده برای سازنده ----------
+def admin_log(text):
+    """بدون اینکه جواب کاربر رو کند کنه، لاگ رو توی چت سازنده می‌فرسته."""
+    if BOT is None:
+        return
+    asyncio.create_task(_send_log(text))
+
+
+async def _send_log(text):
+    try:
+        await BOT.send_message(LOG_CHAT_ID, f"🪵 {esc(text)}")
+    except Exception:
+        log.exception("admin log failed")
+
+
+_banned_notice: dict[int, float] = {}
+
+
+def log_banned_attempt(user: User):
+    """برای هر کاربر مسدودشده، حداکثر یک بار در ساعت لاگ می‌زنه تا اسپم نشه."""
+    now = time.time()
+    if now - _banned_notice.get(user.id, 0) < 3600:
+        return
+    _banned_notice[user.id] = now
+    admin_log(f"کاربر مسدودشده پیام داد: {user.first_name or ''} ({user.id})")
+
+
+# ---------- هوش مصنوعی (استریم + fallback) ----------
 def model_chain():
     """لیست مدل‌ها به ترتیب اولویت (از تنظیم پنل یا از .env)."""
     raw = get_setting("model", AI_MODEL)
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
-async def ask_ai(messages):
-    """مدل‌ها رو به ترتیب امتحان می‌کنه. اگه یکی خطا داد یا جواب خالی داد، می‌ره سراغ بعدی."""
+async def stream_ai(messages):
+    """
+    تکه‌تکه جواب رو برمی‌گردونه (async generator).
+    اگه مدلی قبل از اولین تکه خطا بده یا جواب خالی بده، سراغ مدل بعدی می‌ره.
+    اگه وسط جواب خطا بده، همون بخش رو نگه می‌داره و تمام می‌کنه.
+    """
     headers = {"Authorization": f"Bearer {AI_API_KEY}"}
     last_error = None
-    async with httpx.AsyncClient(timeout=30) as http:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as http:
         for model in model_chain():
-            payload = {"model": model, "messages": messages, "temperature": 0.8}
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.8,
+                "stream": True,
+            }
+            started = False
             try:
-                r = await http.post(f"{AI_BASE_URL}/chat/completions", json=payload, headers=headers)
-                r.raise_for_status()
-                content = (r.json()["choices"][0]["message"]["content"] or "").strip()
-                if content:
-                    return content
-                last_error = ValueError(f"empty reply from {model}")
-                log.warning("model %s returned empty reply", model)
+                async with http.stream(
+                    "POST", f"{AI_BASE_URL}/chat/completions", json=payload, headers=headers
+                ) as r:
+                    if r.status_code >= 400:
+                        await r.aread()
+                        raise RuntimeError(f"HTTP {r.status_code}")
+                    async for line in r.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        piece = (choices[0].get("delta") or {}).get("content") or ""
+                        if piece:
+                            started = True
+                            yield piece
             except Exception as e:
                 last_error = e
                 log.warning("model %s failed: %s", model, e)
+                if started:
+                    # جواب نیمه‌کاره رو نگه می‌داریم و مدل دیگه‌ای رو وسط جواب شروع نمی‌کنیم
+                    admin_log(f"مدل {model} وسط جواب خطا داد: {str(e)[:300]}")
+                    return
+                admin_log(f"مدل {model} خطا داد: {str(e)[:300]}")
+                continue
+            if started:
+                return
+            last_error = ValueError(f"empty reply from {model}")
+            admin_log(f"مدل {model} جواب خالی داد")
+    admin_log("همه‌ی مدل‌ها شکست خوردن")
     raise RuntimeError("all models failed") from last_error
 
 
+# ---------- کانال اجباری ----------
+async def is_channel_member(bot: Bot, uid: int) -> bool:
+    if not FORCE_CHANNEL or is_admin(uid):
+        return True
+    try:
+        m = await bot.get_chat_member(FORCE_CHANNEL, uid)
+        return m.status in ("member", "administrator", "creator", "restricted")
+    except Exception as e:
+        # اگه ربات توی کانال ادمین نباشه یا تنظیمات غلط باشه، همه رو بلاک نکنیم
+        log.warning("force channel check failed: %s", e)
+        return True
+
+
+def join_kb():
+    url = f"https://t.me/{FORCE_CHANNEL.lstrip('@')}"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [url_btn("📣 عضو کانال شو", url, "primary")],
+        [btn("✅ عضو شدم", "joincheck", "success")],
+    ])
+
+
+# ---------- بک‌آپ دیتابیس ----------
+def make_backup() -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = Path(f"backup_{stamp}.db")
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return path
+
+
+async def send_backup(bot: Bot, chat_id: int):
+    path = await asyncio.to_thread(make_backup)
+    try:
+        await bot.send_document(chat_id, FSInputFile(path), caption=f"📦 بک‌آپ دیتابیس: {path.name}")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+async def backup_loop(bot: Bot):
+    while True:
+        await asyncio.sleep(BACKUP_EVERY)
+        try:
+            await send_backup(bot, ADMIN_ID)
+            log.info("daily backup sent")
+        except Exception:
+            log.exception("daily backup failed")
+
+
+# ---------- خروجی CSV ----------
+def users_csv() -> bytes:
+    rows = db_run(
+        "SELECT id, username, first_name, is_banned, msg_count, joined_at, last_seen "
+        "FROM users ORDER BY id",
+        fetch="all",
+    )
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "username", "first_name", "is_banned", "msg_count", "joined_at", "last_seen"])
+    for r in rows:
+        w.writerow(tuple(r))
+    return buf.getvalue().encode("utf-8-sig")  # utf-8-sig تا اکسل فارسی رو درست نشون بده
+
+
+# ---------- ساخت‌وساز UI ----------
 def banner_input():
     if BANNER.startswith("http"):
         return BANNER
@@ -273,6 +447,13 @@ async def edit_screen(cb: CallbackQuery, text, markup, photo=None):
         log.warning("edit_screen: %s", e)
 
 
+async def safe_edit(msg: Message, text, markup=None):
+    try:
+        await msg.edit_text(text, reply_markup=markup)
+    except Exception as e:  # مثلا "message is not modified" یا خطای parse
+        log.debug("edit skipped: %s", e)
+
+
 def btn(text, data, style=None):
     """دکمه‌ی اینلاین. style یکی از: primary, success, danger (رنگ دکمه)."""
     kw = {"text": text, "callback_data": data}
@@ -281,12 +462,26 @@ def btn(text, data, style=None):
     return InlineKeyboardButton(**kw)
 
 
+def url_btn(text, url, style=None):
+    kw = {"text": text, "url": url}
+    if style:
+        kw["style"] = style
+    return InlineKeyboardButton(**kw)
+
+
+def feedback_kb(fid):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        btn("👍", f"fb:up:{fid}", "success"),
+        btn("👎", f"fb:down:{fid}", "danger"),
+    ]])
+
+
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats", "primary")],
         [btn("📢 پیام همگانی", "broadcast", "success"), btn("✏️ پرامپت", "prompt", "success")],
-        [btn("🧠 تغییر مدل", "model", "success")],
-        [btn("✖️ بستن", "close", "danger")],
+        [btn("🧠 تغییر مدل", "model", "success"), btn("📤 خروجی CSV", "csv", "primary")],
+        [btn("💾 بک‌آپ الان", "backup", "primary"), btn("✖️ بستن", "close", "danger")],
     ])
 
 
@@ -336,6 +531,8 @@ def stats_text():
     today = db_run(
         "SELECT COUNT(*) AS c FROM users WHERE date(last_seen)=date('now')", fetch="one"
     )["c"]
+    up = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=1", fetch="one")["c"]
+    down = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=-1", fetch="one")["c"]
     model = esc(get_setting("model", AI_MODEL))
     return (
         "📊 <b>آمار</b>\n\n"
@@ -343,6 +540,7 @@ def stats_text():
         f"🟢 فعال امروز: {today}\n"
         f"🚫 مسدود: {banned}\n"
         f"💬 کل پیام‌های AI: {msgs}\n"
+        f"👍 رأی مثبت: {up}  |  👎 رأی منفی: {down}\n"
         f"🧠 مدل: <code>{model}</code>"
     )
 
@@ -500,17 +698,42 @@ async def got_model(message: Message, state: FSMContext):
 async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     action, _, arg = (cb.data or "").partition(":")
 
-    # دکمه‌های عمومی
+    # ----- دکمه‌های عمومی (همه می‌تونن بزنن) -----
     if action == "help":
         await cb.answer()
         await cb.message.answer(help_text())
         return
+
     if action == "reset":
         clear_history(chat_key(cb.message.chat.id))
         await cb.answer("گفتگو ریست شد ✅")
         return
 
-    # از این به بعد فقط سازنده
+    if action == "joincheck":
+        if await is_channel_member(bot, cb.from_user.id):
+            await cb.answer("ممنونم ✅ حالا بپرس")
+        else:
+            await cb.answer("هنوز عضو نشدی 😒", show_alert=True)
+        return
+
+    if action == "fb":
+        kind, _, fid = arg.partition(":")
+        rating = 1 if kind == "up" else -1
+        changed = db_exec(
+            "UPDATE feedback SET rating=? WHERE id=? AND rating IS NULL",
+            (rating, int(fid)),
+        )
+        if changed:
+            await cb.answer("ممنونم! ثبت شد ✅")
+            try:
+                await cb.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+        else:
+            await cb.answer("قبلاً ثبت شده 🙂")
+        return
+
+    # ----- از این به بعد فقط سازنده -----
     if not is_admin(cb.from_user.id):
         await cb.answer("این بخش فقط مال سازنده‌ست 😒", show_alert=True)
         return
@@ -545,6 +768,17 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
     elif action == "stats":
         await edit_screen(cb, stats_text(), back_kb())
+
+    elif action == "csv":
+        data = users_csv()
+        await cb.message.answer_document(
+            BufferedInputFile(data, filename="users.csv"),
+            caption="📤 خروجی کاربرها",
+        )
+
+    elif action == "backup":
+        await cb.message.answer("⏳ در حال ساخت بک‌آپ…")
+        await send_backup(bot, cb.from_user.id)
 
     elif action == "broadcast":
         await state.set_state(Admin.broadcast)
@@ -611,7 +845,13 @@ async def chat(message: Message, bot: Bot):
     upsert_user(user)
     row = get_user(user.id)
     if row["is_banned"] and not is_admin(user.id):
+        log_banned_attempt(user)
         return
+
+    if not await is_channel_member(bot, user.id):
+        await message.reply(JOIN_TEXT, reply_markup=join_kb())
+        return
+
     if not is_admin(user.id) and rate_limited(user.id):
         await message.reply("یه کم آروم‌تر! حداکثر ۸ پیام در دقیقه 😤")
         return
@@ -620,34 +860,52 @@ async def chat(message: Message, bot: Bot):
     speaker = f"{user.first_name}: " if is_group else ""
     content = speaker + text
 
-    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     msgs = [{"role": "system", "content": system_prompt_for(user.id)}]
     msgs += get_history(key)
     msgs.append({"role": "user", "content": content})
 
+    # پیام اولیه، بعد با استریم ویرایش می‌شه
+    placeholder = await message.reply("⏳")
+    parts: list[str] = []
+    last_edit = 0.0
     try:
-        answer = await ask_ai(msgs)
+        async for piece in stream_ai(msgs):
+            parts.append(piece)
+            if time.monotonic() - last_edit > 1.2:
+                await safe_edit(placeholder, esc("".join(parts)[:3000]))
+                last_edit = time.monotonic()
     except Exception:
         log.exception("AI request failed")
-        await message.reply("⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
+        await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
+        return
+
+    answer = "".join(parts).strip()
+    if not answer:
+        await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره بپرس.")
         return
 
     add_history(key, "user", content)
     add_history(key, "assistant", answer)
     db_run("UPDATE users SET msg_count = msg_count + 1 WHERE id=?", (user.id,))
-    await message.reply(esc(answer)[:4000])
+    fid = add_feedback(user.id, key, content, answer)
+    await safe_edit(placeholder, esc(answer[:3000]), feedback_kb(fid))
 
 
 # ---------- اجرا ----------
 async def main():
-    global BOT_USERNAME
+    global BOT, BOT_USERNAME
     init_db()
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    me = await bot.get_me()
+    BOT = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    me = await BOT.get_me()
     BOT_USERNAME = me.username or ""
+
+    asyncio.create_task(backup_loop(BOT))
+    admin_log("ربات روشن شد ✅")
+
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    await dp.start_polling(bot)
+    await dp.start_polling(BOT)
 
 
 if __name__ == "__main__":
