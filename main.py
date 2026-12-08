@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from html import escape as esc
 from pathlib import Path
@@ -41,6 +42,7 @@ from tools import (
     do_broadcast,
     get_tool_schemas,
     init_tools_db,
+    quick_math,
     reminder_loop,
     run_tool,
     set_banned,
@@ -97,12 +99,24 @@ ADMIN_HOME = (
     "کاربرها، آمار، پیام همگانی و تنظیمات مغز من — همه‌چی اینجاست 👇"
 )
 USER_WELCOME = (
-    "سلام {name} 👋\n"
-    "من یه دستیار هوش مصنوعی‌ام. هر سوالی داری بپرس.\n"
-    "توی گروه هم منشنم کن یا روی پیامم ریپلای بزن (اگه حوصله داشته باشم 😏).\n"
-    "🎟 هر روز {daily} توکن داری؛ هر پیام = ۱ توکن (با /tokens ببینش)."
+    "✨ <b>{greet} {name}!</b>\n\n"
+    "من <b>nobody</b> ام؛ یه دستیار هوش‌مصنوعی که هر سوالی داری ازم بپرسی.\n\n"
+    "🔹 جواب سوال‌هات با هوش مصنوعی\n"
+    "🔹 جستجوی وب و خوندن لینک\n"
+    "🔹 ماشین‌حساب فوری و <b>رایگان</b> 🧮\n"
+    "🔹 یادداشت و یادآوری ⏰\n\n"
+    "🎟 امروز <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
+    "💬 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
+EXAMPLES_TEXT = (
+    "💡 <b>چیا می‌تونی ازم بپرسی؟</b>\n\n"
+    "🧮 <code>۲۵ × ۱۸ + ۷۰۰ =</code> (فوری و رایگان)\n"
+    "🌦 هوای تهران فردا چطوره؟\n"
+    "📝 یه یادداشت بذار: خرید نون و پنیر\n"
+    "⏰ ساعت ۲۰ یادم بنداز قرص بخورم\n"
+    "🔗 یه لینک بفرست تا خلاصه‌اش کنم"
+)
 
 BOT = None            # بعد از اجرا مقداردهی می‌شه
 BOT_USERNAME = ""
@@ -349,6 +363,25 @@ def model_chain():
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
+_http_client: httpx.AsyncClient | None = None
+
+
+def get_http() -> httpx.AsyncClient:
+    """یه کلاینت HTTP برای همه‌ی درخواست‌های مدل. اتصال‌ها دوباره استفاده می‌شن و جواب سریع‌تر میاد."""
+    global _http_client
+    if _http_client is None:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(60.0),
+            limits=httpx.Limits(max_keepalive_connections=10),
+        )
+    return _http_client
+
+
+@asynccontextmanager
+async def _shared_http():
+    yield get_http()
+
+
 async def stream_round(messages, tools, ui):
     """
     یک دور درخواست به مدل. متن رو زنده به ui می‌ده و (متن، درخواست_ابزارها) برمی‌گردونه.
@@ -356,7 +389,7 @@ async def stream_round(messages, tools, ui):
     """
     headers = {"Authorization": f"Bearer {AI_API_KEY}"}
     last_error = None
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as http:
+    async with _shared_http() as http:
         for model in model_chain():
             payload = {"model": model, "messages": messages, "temperature": 0.8, "stream": True}
             if tools:
@@ -445,19 +478,24 @@ async def run_agent(msgs, ctx, ui):
             return content
 
         msgs.append({"role": "assistant", "content": content or None, "tool_calls": calls})
-        for call in calls:
+
+        async def _run_one(call):
             name = call["function"]["name"]
             try:
                 args = json.loads(call["function"]["arguments"] or "{}")
             except ValueError:
                 args = {}
-            await ui.status(f"🔧 {TOOL_LABELS.get(name, name)}…")
             try:
                 result = await run_tool(name, args, ctx)
             except Exception as e:
                 log.exception("tool %s failed", name)
                 result = f"خطا در اجرای ابزار: {e}"
-            msgs.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)[:6000]})
+            return {"role": "tool", "tool_call_id": call["id"], "content": str(result)[:6000]}
+
+        labels = "، ".join(TOOL_LABELS.get(c["function"]["name"], c["function"]["name"]) for c in calls)
+        await ui.status(f"🔧 {labels}…")
+        # ابزارهای مستقل همزمان اجرا می‌شن تا زمان کمتر بشه (ترتیب نتایج حفظ می‌شه)
+        msgs.extend(await asyncio.gather(*(_run_one(c) for c in calls)))
 
     # سقف دور ابزار رسیده: جواب نهایی بدون ابزار
     content, _ = await stream_round(msgs, None, ui)
@@ -476,7 +514,7 @@ class ReplyUI:
     async def text(self, piece):
         self.buf.append(piece)
         self.shown = True
-        if time.monotonic() - self.last > 1.2:
+        if time.monotonic() - self.last > 0.9:
             self.last = time.monotonic()
             await safe_edit(self.msg, esc("".join(self.buf)[:2800]))
 
@@ -637,6 +675,8 @@ def user_home_kb():
         btn("❓ راهنما", "help", "primary"),
         btn("🎟 توکن‌هام", "credits", "primary"),
         btn("🔄 ریست گفتگو", "reset", "danger"),
+    ], [
+        btn("💡 نمونه سؤال", "examples", "primary"),
     ]])
 
 
@@ -690,6 +730,19 @@ def stats_text():
     )
 
 
+def greeting():
+    h = datetime.now(TEHRAN).hour
+    if h < 5:
+        return "شب بخیر"
+    if h < 12:
+        return "صبح بخیر"
+    if h < 17:
+        return "ظهر بخیر"
+    if h < 21:
+        return "عصر بخیر"
+    return "شب بخیر"
+
+
 def help_text():
     return (
         "📌 <b>راهنما</b>\n\n"
@@ -697,6 +750,7 @@ def help_text():
         f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا روی پیامم ریپلای بزن\n"
         "• مثلاً بگو «ساعت ۲۰ یادم بنداز...» یا «یه یادداشت بذار...»\n"
         "• /tokens ← توکن‌های امروزت\n"
+        "• عبارت ریاضی بفرست (مثلاً ۲۵×۱۸+۷۰۰) تا فوری و رایگان حسابش کنم\n"
         "• /reset ← پاک کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -752,7 +806,7 @@ async def cmd_start(message: Message):
     if is_admin(message.from_user.id):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
-        await send_screen(message, USER_WELCOME.format(name=name, daily=DAILY_CREDITS), user_home_kb())
+        await send_screen(message, USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting()), user_home_kb())
 
 
 @router.message(Command("admin"))
@@ -867,6 +921,11 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if action == "help":
         await cb.answer()
         await cb.message.answer(help_text())
+        return
+
+    if action == "examples":
+        await cb.answer()
+        await cb.message.answer(EXAMPLES_TEXT)
         return
 
     if action == "credits":
@@ -1050,6 +1109,16 @@ async def chat(message: Message, bot: Bot):
         return
 
     # هر پیام AI یک توکن می‌خواد؛ سازنده نامحدوده
+    # عبارت ریاضی ساده رو بدون مدل و بدون توکن حساب می‌کنیم (فوری)
+    math = quick_math(text)
+    if math is not None:
+        result, ok = math
+        if ok:
+            await message.reply(f"🧮 <code>{esc(text)}</code> = <b>{esc(result)}</b>")
+        else:
+            await message.reply(f"⚠️ {esc(result)}")
+        return
+
     kind = None
     if not is_admin(user.id):
         kind = spend_credit(user.id)
@@ -1064,7 +1133,6 @@ async def chat(message: Message, bot: Bot):
     speaker = f"{user.first_name}: " if is_group else ""
     content = speaker + text
 
-    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     msgs = [{"role": "system", "content": system_prompt_for(user.id)}]
     msgs += get_history(key)
     msgs.append({"role": "user", "content": content})
