@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextvars
 import csv
 import io
 import json
@@ -432,6 +433,10 @@ async def _shared_http():
     yield get_http()
 
 
+# مدلی که آخرین جواب موفق رو داده (برای نمایش به سازنده)
+used_model_var: contextvars.ContextVar[str] = contextvars.ContextVar("used_model", default="")
+
+
 class HTTPStatusError(RuntimeError):
     """خطای HTTP از سرور مدل. کدش رو نگه می‌داره تا بفهمیم مشکل از کلیده یا از مدل."""
 
@@ -547,6 +552,7 @@ async def stream_round(messages, tools, ui):
                             "function": {"name": v["name"], "arguments": v["arguments"] or "{}"},
                         })
                 if content or calls:
+                    used_model_var.set(f"{prov['name']} · {model}")
                     return content, calls
                 last_error = ValueError(f"empty reply from {model}")
                 admin_log(f"مدل {model} جواب خالی داد")
@@ -1330,7 +1336,12 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
     add_history(key, "assistant", answer)
     db_run("UPDATE users SET msg_count = msg_count + 1 WHERE id=?", (user.id,))
     fid = add_feedback(user.id, key, history_text, answer)
-    await ui.finish(answer, feedback_kb(fid))
+    shown_answer = answer
+    if is_admin(user.id):
+        used = used_model_var.get()
+        if used:
+            shown_answer = f"{answer}\n\n🤖 {used}"
+    await ui.finish(shown_answer, feedback_kb(fid))
 
 
 class NullUI:
