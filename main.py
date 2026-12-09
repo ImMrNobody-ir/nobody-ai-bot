@@ -96,6 +96,11 @@ XAI_BASE_URL = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/")
 XAI_API_KEYS = [k.strip() for k in os.getenv("XAI_API_KEYS", "").split(",") if k.strip()]
 XAI_MODELS = [m.strip() for m in os.getenv("XAI_MODELS", "grok-4").split(",") if m.strip()]
 XAI_VISION_MODEL = os.getenv("XAI_VISION_MODEL", "grok-4").strip()
+# Groq (اختیاری): اگه GROQ_API_KEYS ست بشه، به‌عنوان یک provider جدا استفاده می‌شه
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+GROQ_API_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
+GROQ_MODELS = [m.strip() for m in os.getenv("GROQ_MODELS", "llama-3.3-70b-versatile").split(",") if m.strip()]
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -395,6 +400,14 @@ def providers():
         "models": model_chain(),
         "vision": VISION_MODEL,
     }]
+    if GROQ_API_KEYS:
+        out.append({
+            "name": "groq",
+            "base": GROQ_BASE_URL,
+            "keys": GROQ_API_KEYS,
+            "models": GROQ_MODELS,
+            "vision": GROQ_VISION_MODEL,
+        })
     if XAI_API_KEYS:
         out.append({
             "name": "xai",
@@ -423,6 +436,8 @@ def providers():
 
 def _configured_names():
     names = ["main"]
+    if GROQ_API_KEYS:
+        names.append("groq")
     if XAI_API_KEYS:
         names.append("xai")
     if CF_ACCOUNT_ID and CF_API_KEYS:
@@ -430,7 +445,7 @@ def _configured_names():
     return names
 
 
-API_LABELS = {"main": "سرویس اصلی", "xai": "Grok (xAI)", "cloudflare": "Cloudflare Workers AI"}
+API_LABELS = {"main": "سرویس اصلی", "groq": "Groq", "xai": "Grok (xAI)", "cloudflare": "Cloudflare Workers AI"}
 
 
 def candidates(msgs):
@@ -472,8 +487,9 @@ used_model_var: contextvars.ContextVar[str] = contextvars.ContextVar("used_model
 class HTTPStatusError(RuntimeError):
     """خطای HTTP از سرور مدل. کدش رو نگه می‌داره تا بفهمیم مشکل از کلیده یا از مدل."""
 
-    def __init__(self, code):
-        super().__init__(f"HTTP {code}")
+    def __init__(self, code, body=""):
+        msg = f"HTTP {code}: {body}" if body else f"HTTP {code}"
+        super().__init__(msg)
         self.code = code
 
 
@@ -527,8 +543,8 @@ async def stream_round(messages, tools, ui):
                         "POST", f"{prov['base']}/chat/completions", json=payload, headers=headers
                     ) as r:
                         if r.status_code >= 400:
-                            await r.aread()
-                            raise HTTPStatusError(r.status_code)
+                            body = (await r.aread()).decode("utf-8", "ignore")[:300]
+                            raise HTTPStatusError(r.status_code, body)
                         async for line in r.aiter_lines():
                             if not line.startswith("data:"):
                                 continue
