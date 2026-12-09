@@ -61,7 +61,10 @@ log = logging.getLogger("bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-AI_API_KEY = os.environ["AI_API_KEY"]
+# یک یا چند کلید با کاما. اگه چندتا باشه، درخواست‌ها به نوبت از کلیدها می‌رن
+AI_API_KEYS = [k.strip() for k in os.environ.get("AI_API_KEYS", os.environ.get("AI_API_KEY", "")).split(",") if k.strip()]
+if not AI_API_KEYS:
+    raise RuntimeError("AI_API_KEY یا AI_API_KEYS باید تنظیم بشه")
 # لیست مدل‌ها به ترتیب اولویت (با کاما جدا می‌شن). اگه اولی جواب نده، سراغ بعدی می‌ره.
 AI_MODEL = os.getenv(
     "AI_MODEL",
@@ -80,6 +83,13 @@ RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر
 DAILY_CREDITS = int(os.getenv("DAILY_CREDITS", "10"))  # توکن روزانه‌ی هر کاربر عادی؛ هر پیام AI = ۱ توکن
 # مدل بینایی (اختیاری): وقتی پیام عکس داشته باشه، اول این مدل امتحان می‌شه
 VISION_MODEL = os.getenv("VISION_MODEL", "").strip()
+# Cloudflare Workers AI (اختیاری): اگه CF_ACCOUNT_ID و CF_API_KEYS ست بشه، به عنوان پشتیبان استفاده می‌شه
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
+CF_API_KEYS = [k.strip() for k in os.getenv("CF_API_KEYS", "").split(",") if k.strip()]
+CF_MODELS = [m.strip() for m in os.getenv(
+    "CF_MODELS", "@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/meta/llama-3.1-8b-instruct"
+).split(",") if m.strip()]
+CF_VISION_MODEL = os.getenv("CF_VISION_MODEL", "@cf/meta/llama-3.2-11b-vision-instruct").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -370,13 +380,37 @@ def model_chain():
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
-def model_chain_for(msgs):
-    """اگه پیام عکس داشته باشه، اول مدل بینایی (VISION_MODEL) رو امتحان می‌کنه."""
-    chain = model_chain()
+def providers():
+    """providerها به ترتیب اولویت: اول سرویس اصلی، بعد Cloudflare (اگه تنظیم شده باشه)."""
+    out = [{
+        "name": "main",
+        "base": AI_BASE_URL,
+        "keys": AI_API_KEYS,
+        "models": model_chain(),
+        "vision": VISION_MODEL,
+    }]
+    if CF_ACCOUNT_ID and CF_API_KEYS:
+        out.append({
+            "name": "cloudflare",
+            "base": f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1",
+            "keys": CF_API_KEYS,
+            "models": CF_MODELS,
+            "vision": CF_VISION_MODEL,
+        })
+    return out
+
+
+def candidates(msgs):
+    """لیست (provider, مدل) به ترتیب امتحان. اگه پیام عکس داشته باشه، مدل بینایی هر provider اول میاد."""
     has_image = any(isinstance(m.get("content"), list) for m in msgs)
-    if has_image and VISION_MODEL:
-        return [VISION_MODEL] + [m for m in chain if m != VISION_MODEL]
-    return chain
+    out = []
+    for prov in providers():
+        models = list(prov["models"])
+        v = prov["vision"]
+        if has_image and v:
+            models = [v] + [m for m in models if m != v]
+        out.extend((prov, m) for m in models)
+    return out
 
 
 _http_client: httpx.AsyncClient | None = None
@@ -398,81 +432,125 @@ async def _shared_http():
     yield get_http()
 
 
+class HTTPStatusError(RuntimeError):
+    """خطای HTTP از سرور مدل. کدش رو نگه می‌داره تا بفهمیم مشکل از کلیده یا از مدل."""
+
+    def __init__(self, code):
+        super().__init__(f"HTTP {code}")
+        self.code = code
+
+
+# کد خطا -> چند ثانیه کلید کنار گذاشته بشه
+KEY_COOLDOWN_SECONDS = {401: 86400, 402: 1800, 403: 86400, 429: 600}
+_key_rr: dict[str, int] = {}
+_key_cooldown: dict[str, float] = {}
+
+
+def mask_key(key: str) -> str:
+    return f"…{key[-4:]}" if key else ""
+
+
+def mark_key_bad(key: str, seconds: int):
+    _key_cooldown[key] = time.monotonic() + seconds
+
+
+def key_order(prov) -> list[str]:
+    """کلیدهای همون provider رو به نوبت برمی‌گردونه. کلیدهای خنک (سهمیه تموم یا نامعتبر) آخر می‌افتن."""
+    keys = prov["keys"]
+    n = len(keys)
+    rr = _key_rr.get(prov["name"], 0)
+    _key_rr[prov["name"]] = rr + 1
+    start = rr % n
+    ordered = [keys[(start + i) % n] for i in range(n)]
+    now = time.monotonic()
+    ready = [k for k in ordered if _key_cooldown.get(k, 0) <= now]
+    cooling = [k for k in ordered if _key_cooldown.get(k, 0) > now]
+    return ready + cooling
+
+
 async def stream_round(messages, tools, ui):
     """
     یک دور درخواست به مدل. متن رو زنده به ui می‌ده و (متن، درخواست_ابزارها) برمی‌گردونه.
+    برای هر مدل، کلیدها به نوبت امتحان می‌شن؛ کلیدی که سهمیه‌اش تموم شده یا نامعتبره کنار گذاشته می‌شه.
     اگه مدلی قبل از نشون دادن متن خطا بده یا خالی جواب بده، سراغ مدل بعدی می‌ره.
     """
-    headers = {"Authorization": f"Bearer {AI_API_KEY}"}
     last_error = None
     async with _shared_http() as http:
-        for model in model_chain_for(messages):
-            payload = {"model": model, "messages": messages, "temperature": 0.8, "stream": True}
-            if tools:
-                payload["tools"] = tools
-            parts: list[str] = []
-            tool_acc: dict[int, dict] = {}
-            shown = False
-            try:
-                async with http.stream(
-                    "POST", f"{AI_BASE_URL}/chat/completions", json=payload, headers=headers
-                ) as r:
-                    if r.status_code >= 400:
-                        await r.aread()
-                        raise RuntimeError(f"HTTP {r.status_code}")
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(data)
-                        except ValueError:
-                            continue
-                        choices = obj.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        piece = delta.get("content") or ""
-                        if piece:
-                            parts.append(piece)
-                            shown = True
-                            await ui.text(piece)
-                        for tc in delta.get("tool_calls") or []:
-                            idx = tc.get("index", 0)
-                            slot = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                            if tc.get("id"):
-                                slot["id"] = tc["id"]
-                            fn = tc.get("function") or {}
-                            if fn.get("name"):
-                                slot["name"] += fn["name"]
-                            if fn.get("arguments"):
-                                slot["arguments"] += fn["arguments"]
-            except Exception as e:
-                last_error = e
-                log.warning("model %s failed: %s", model, e)
-                if shown:
-                    # متن نیمه‌کاره دیده شده؛ وسطش مدل عوض نمی‌کنیم
-                    admin_log(f"مدل {model} وسط جواب خطا داد: {str(e)[:300]}")
-                    raise
-                admin_log(f"مدل {model} خطا داد: {str(e)[:300]}")
-                continue
+        for prov, model in candidates(messages):
+            for key in key_order(prov):
+                headers = {"Authorization": f"Bearer {key}"}
+                payload = {"model": model, "messages": messages, "temperature": 0.8, "stream": True}
+                if tools:
+                    payload["tools"] = tools
+                parts: list[str] = []
+                tool_acc: dict[int, dict] = {}
+                shown = False
+                try:
+                    async with http.stream(
+                        "POST", f"{prov['base']}/chat/completions", json=payload, headers=headers
+                    ) as r:
+                        if r.status_code >= 400:
+                            await r.aread()
+                            raise HTTPStatusError(r.status_code)
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(data)
+                            except ValueError:
+                                continue
+                            choices = obj.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content") or ""
+                            if piece:
+                                parts.append(piece)
+                                shown = True
+                                await ui.text(piece)
+                            for tc in delta.get("tool_calls") or []:
+                                idx = tc.get("index", 0)
+                                slot = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["arguments"] += fn["arguments"]
+                except Exception as e:
+                    last_error = e
+                    log.warning("model %s failed (key %s): %s", model, mask_key(key), e)
+                    if shown:
+                        # متن نیمه‌کاره دیده شده؛ وسطش مدل یا کلید عوض نمی‌کنیم
+                        admin_log(f"مدل {model} وسط جواب خطا داد: {str(e)[:300]}")
+                        raise
+                    code = getattr(e, "code", None)
+                    if code in KEY_COOLDOWN_SECONDS:
+                        mark_key_bad(key, KEY_COOLDOWN_SECONDS[code])
+                        admin_log(f"کلید {mask_key(key)} خطای {code} داد؛ رفتیم سراغ کلید بعدی")
+                        continue
+                    admin_log(f"مدل {model} خطا داد: {str(e)[:300]}")
+                    break
 
-            content = "".join(parts)
-            calls = []
-            for idx in sorted(tool_acc):
-                v = tool_acc[idx]
-                if v["name"]:
-                    calls.append({
-                        "id": v["id"] or f"call_{idx}",
-                        "type": "function",
-                        "function": {"name": v["name"], "arguments": v["arguments"] or "{}"},
-                    })
-            if content or calls:
-                return content, calls
-            last_error = ValueError(f"empty reply from {model}")
-            admin_log(f"مدل {model} جواب خالی داد")
+                content = "".join(parts)
+                calls = []
+                for idx in sorted(tool_acc):
+                    v = tool_acc[idx]
+                    if v["name"]:
+                        calls.append({
+                            "id": v["id"] or f"call_{idx}",
+                            "type": "function",
+                            "function": {"name": v["name"], "arguments": v["arguments"] or "{}"},
+                        })
+                if content or calls:
+                    return content, calls
+                last_error = ValueError(f"empty reply from {model}")
+                admin_log(f"مدل {model} جواب خالی داد")
+                break
     admin_log("همه‌ی مدل‌ها شکست خوردن")
     raise RuntimeError("all models failed") from last_error
 
