@@ -99,8 +99,8 @@ XAI_VISION_MODEL = os.getenv("XAI_VISION_MODEL", "grok-4").strip()
 # Groq (اختیاری): اگه GROQ_API_KEYS ست بشه، به‌عنوان یک provider جدا استفاده می‌شه
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 GROQ_API_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
-GROQ_MODELS = [m.strip() for m in os.getenv("GROQ_MODELS", "llama-3.3-70b-versatile").split(",") if m.strip()]
-GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+GROQ_MODELS = [m.strip() for m in os.getenv("GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
