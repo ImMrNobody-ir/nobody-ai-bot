@@ -101,6 +101,13 @@ GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rst
 GROQ_API_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
 GROQ_MODELS = [m.strip() for m in os.getenv("GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
+# OpenRouter (اختیاری): اگه OPENROUTER_API_KEYS ست بشه، یک provider جدا. مدل‌های رایگان اسمشون با :free تموم می‌شه
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+OPENROUTER_API_KEYS = [k.strip() for k in os.getenv("OPENROUTER_API_KEYS", "").split(",") if k.strip()]
+OPENROUTER_MODELS = [m.strip() for m in os.getenv(
+    "OPENROUTER_MODELS", "openai/gpt-oss-120b:free,meta-llama/llama-3.3-70b-instruct:free"
+).split(",") if m.strip()]
+OPENROUTER_VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL", "google/gemma-3-27b-it:free").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -400,6 +407,14 @@ def providers():
         "models": model_chain(),
         "vision": VISION_MODEL,
     }]
+    if OPENROUTER_API_KEYS:
+        out.append({
+            "name": "openrouter",
+            "base": OPENROUTER_BASE_URL,
+            "keys": OPENROUTER_API_KEYS,
+            "models": OPENROUTER_MODELS,
+            "vision": OPENROUTER_VISION_MODEL,
+        })
     if GROQ_API_KEYS:
         out.append({
             "name": "groq",
@@ -436,6 +451,8 @@ def providers():
 
 def _configured_names():
     names = ["main"]
+    if OPENROUTER_API_KEYS:
+        names.append("openrouter")
     if GROQ_API_KEYS:
         names.append("groq")
     if XAI_API_KEYS:
@@ -445,7 +462,7 @@ def _configured_names():
     return names
 
 
-API_LABELS = {"main": "سرویس اصلی", "groq": "Groq", "xai": "Grok (xAI)", "cloudflare": "Cloudflare Workers AI"}
+API_LABELS = {"main": "سرویس اصلی", "openrouter": "OpenRouter", "groq": "Groq", "xai": "Grok (xAI)", "cloudflare": "Cloudflare Workers AI"}
 
 
 def candidates(msgs):
