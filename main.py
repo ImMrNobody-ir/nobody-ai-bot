@@ -411,7 +411,26 @@ def providers():
             "models": CF_MODELS,
             "vision": CF_VISION_MODEL,
         })
+    pref = get_setting("api_pref", "auto")
+    if pref != "auto":
+        chosen = [p for p in out if p["name"] == pref]
+        if chosen:
+            rest = [p for p in out if p["name"] != pref]
+            strict = get_setting("api_strict", "0") == "1"
+            out = chosen if strict else chosen + rest
     return out
+
+
+def _configured_names():
+    names = ["main"]
+    if XAI_API_KEYS:
+        names.append("xai")
+    if CF_ACCOUNT_ID and CF_API_KEYS:
+        names.append("cloudflare")
+    return names
+
+
+API_LABELS = {"main": "سرویس اصلی", "xai": "Grok (xAI)", "cloudflare": "Cloudflare Workers AI"}
 
 
 def candidates(msgs):
@@ -783,8 +802,39 @@ def admin_kb():
         [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats", "primary")],
         [btn("📢 پیام همگانی", "broadcast", "success"), btn("✏️ پرامپت", "prompt", "success")],
         [btn("🧠 تغییر مدل", "model", "success"), btn("📤 خروجی CSV", "csv", "primary")],
+        [btn("🔌 انتخاب API", "api", "success")],
         [btn("💾 بک‌آپ الان", "backup", "primary"), btn("✖️ بستن", "close", "danger")],
     ])
+
+
+def api_text():
+    cur = get_setting("api_pref", "auto")
+    strict = get_setting("api_strict", "0") == "1"
+    return (
+        "🔌 <b>انتخاب API</b>\n\n"
+        f"انتخاب فعلی: <code>{esc(cur)}</code>\n"
+        f"حالت: {'فقط همین API' if strict else 'با پشتیبان'}\n\n"
+        "هر درخواست اول از API انتخاب‌شده امتحان می‌شه."
+    )
+
+
+def api_kb():
+    cur = get_setting("api_pref", "auto")
+    strict = get_setting("api_strict", "0") == "1"
+    rows = [[btn(("✅ " if cur == "auto" else "") + "🔀 خودکار (ترتیب پیش‌فرض)", "apisel:auto", "primary")]]
+    for name in _configured_names():
+        mark = "✅ " if cur == name else ""
+        rows.append([btn(mark + API_LABELS.get(name, name), f"apisel:{name}", "success")])
+    rows.append([btn("🔒 فقط همین API: روشن" if strict else "🔓 فقط همین API: خاموش", "apistrict", "primary")])
+    rows.append([btn("🔙 بازگشت", "home", "primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def refresh_api_screen(cb: CallbackQuery):
+    try:
+        await cb.message.edit_text(api_text(), reply_markup=api_kb())
+    except Exception:
+        pass
 
 
 def back_kb():
@@ -847,7 +897,8 @@ def stats_text():
         f"🚫 مسدود: {banned}\n"
         f"💬 کل پیام‌های AI: {msgs}\n"
         f"👍 رأی مثبت: {up}  |  👎 رأی منفی: {down}\n"
-        f"🧠 مدل: <code>{model}</code>"
+        f"🧠 مدل: <code>{model}</code>\n"
+        f"🔌 API: <code>{esc(get_setting('api_pref', 'auto'))}</code>"
     )
 
 
@@ -1179,6 +1230,23 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.answer(
             f"پرامپت فعلی:\n\n{current}\n\nپرامپت جدید رو بفرست. برای برگشت به پیش‌فرض بنویس <code>reset</code>"
         )
+
+    elif action == "api":
+        await cb.message.answer(api_text(), reply_markup=api_kb())
+
+    elif action == "apisel":
+        if arg == "auto" or arg in _configured_names():
+            set_setting("api_pref", arg)
+            await cb.answer("ثبت شد ✅")
+        else:
+            await cb.answer("این API تنظیم نشده", show_alert=True)
+        await refresh_api_screen(cb)
+
+    elif action == "apistrict":
+        new = "0" if get_setting("api_strict", "0") == "1" else "1"
+        set_setting("api_strict", new)
+        await cb.answer("ثبت شد ✅")
+        await refresh_api_screen(cb)
 
     elif action == "model":
         await state.set_state(Admin.model)
