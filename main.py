@@ -91,6 +91,11 @@ CF_MODELS = [m.strip() for m in os.getenv(
     "CF_MODELS", "@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/meta/llama-3.1-8b-instruct"
 ).split(",") if m.strip()]
 CF_VISION_MODEL = os.getenv("CF_VISION_MODEL", "@cf/meta/llama-3.2-11b-vision-instruct").strip()
+# xAI (Grok) اختیاری: اگه XAI_API_KEYS ست بشه، به عنوان پشتیبان بعد از سرویس اصلی استفاده می‌شه
+XAI_BASE_URL = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/")
+XAI_API_KEYS = [k.strip() for k in os.getenv("XAI_API_KEYS", "").split(",") if k.strip()]
+XAI_MODELS = [m.strip() for m in os.getenv("XAI_MODELS", "grok-4").split(",") if m.strip()]
+XAI_VISION_MODEL = os.getenv("XAI_VISION_MODEL", "grok-4").strip()
 PAGE_SIZE = 6
 BACKUP_EVERY = 24 * 3600  # هر چند ثانیه بک‌آپ خودکار
 MAX_STEPS = 5             # حداکثر دور ابزار در هر پیام
@@ -390,6 +395,14 @@ def providers():
         "models": model_chain(),
         "vision": VISION_MODEL,
     }]
+    if XAI_API_KEYS:
+        out.append({
+            "name": "xai",
+            "base": XAI_BASE_URL,
+            "keys": XAI_API_KEYS,
+            "models": XAI_MODELS,
+            "vision": XAI_VISION_MODEL,
+        })
     if CF_ACCOUNT_ID and CF_API_KEYS:
         out.append({
             "name": "cloudflare",
