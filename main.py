@@ -50,6 +50,7 @@ from tools import (
     init_tools_db,
     quick_math,
     reminder_loop,
+    TASK_FILE_TOOL,
     run_tool,
     set_banned,
 )
@@ -628,7 +629,7 @@ async def stream_round(messages, tools, ui):
 
 async def run_agent(msgs, ctx, ui):
     """حلقه‌ی ایجنت: مدل ابزار می‌خواد، ما اجرا می‌کنیم، نتیجه رو می‌فرستیم، تا جواب نهایی."""
-    schemas = get_tool_schemas(ctx["is_admin"])
+    schemas = ctx.get("tools") or get_tool_schemas(ctx["is_admin"])
     for _ in range(MAX_STEPS):
         try:
             content, calls = await stream_round(msgs, schemas, ui)
@@ -958,6 +959,7 @@ def help_text():
         "• عبارت ریاضی بفرست (مثلاً ۲۵×۱۸+۷۰۰) تا فوری و رایگان حسابش کنم\n"
         "• عکس بفرست تا توضیحش بدم یا سؤالی درباره‌ش جواب بدم 🖼\n"
         "• توی هر چتی @ربات سؤالت رو بنویس (حالت اینلاین)\n"
+        "• /task <هدف> ← کار چندمرحله‌ای خودکار (مثلاً خلاصه بساز و یادآوری بذار)\n"
         "• /reset ← پاک کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -1050,6 +1052,170 @@ async def cmd_help(message: Message):
 async def cmd_tokens(message: Message):
     upsert_user(message.from_user)
     await message.answer(credits_text(message.from_user.id))
+
+
+# ---------- وظایف چندمرحله‌ای (/task) ----------
+TASK_MAX_STEPS = 5
+TASK_RESULT_LIMIT = 1500
+running_tasks: set[int] = set()
+task_refs: set = set()
+
+PLANNER_PROMPT = (
+    "تو برنامه‌ریز یه ایجنت هستی. هدف کاربر رو به حداکثر ۵ مرحله‌ی مشخص و قابل اجرا تقسیم کن. "
+    "هر مرحله باید با ابزارهای موجود انجام بشه: جستجوی وب، خوندن لینک، ماشین‌حساب، یادداشت، یادآوری و ساخت فایل متنی. "
+    "اگه کاربر یادآوری خواست، در مرحله‌ی مربوطه بگو از set_reminder استفاده کن و زمان رو با فرمت YYYY-MM-DD HH:MM به وقت تهران بنویس. "
+    "فقط یه آرایه‌ی JSON برگردون، بدون هیچ متن اضافه، با این شکل: "
+    '[{"title": "عنوان کوتاه", "instruction": "دستور کامل برای این مرحله"}]'
+)
+
+
+def parse_plan(text: str) -> list[dict]:
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end <= start:
+        raise ValueError("no json array in plan")
+    data = json.loads(text[start:end + 1])
+    steps = []
+    for item in data if isinstance(data, list) else []:
+        if isinstance(item, dict) and str(item.get("instruction", "")).strip():
+            steps.append({
+                "title": str(item.get("title") or "مرحله")[:60],
+                "instruction": str(item["instruction"]).strip()[:800],
+            })
+    if not steps:
+        raise ValueError("empty plan")
+    return steps[:TASK_MAX_STEPS]
+
+
+async def make_plan(goal: str) -> list[dict]:
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d %H:%M")
+    msgs = [
+        {"role": "system", "content": PLANNER_PROMPT + f"\nزمان فعلی (تهران): {now}"},
+        {"role": "user", "content": goal},
+    ]
+    content, _ = await stream_round(msgs, [], NullUI())
+    return parse_plan(content or "")
+
+
+async def run_task(bot: Bot, chat_id: int, user_id: int, admin: bool, goal: str, status):
+    """هدف رو به مرحله‌ها می‌شکنه، هر مرحله رو جداگانه اجرا می‌کنه و آخر نتیجه و فایل‌ها رو می‌فرسته."""
+
+    def charge():
+        return "admin" if admin else spend_credit(user_id)
+
+    def refund(kind):
+        if kind and kind != "admin":
+            refund_credit(user_id, kind)
+
+    ctx = {
+        "user_id": user_id, "chat_id": chat_id, "is_admin": admin, "bot": bot,
+        "files": [], "tools": get_tool_schemas(admin) + [TASK_FILE_TOOL],
+    }
+    try:
+        kind = charge()
+        if kind is None:
+            await safe_edit(status, "🪫 توکنت برای ساختن برنامه کافی نیست.")
+            return
+        try:
+            plan = await make_plan(goal)
+        except Exception:
+            log.exception("task planning failed")
+            refund(kind)
+            await safe_edit(status, "⚠️ نتونستم برای این هدف برنامه بریزم. هدف رو واضح‌تر بنویس.")
+            return
+
+        states = ["⏳"] * len(plan)
+
+        def render(extra=""):
+            lines = [f"🧭 <b>{esc(goal[:200])}</b>", ""]
+            lines += [f"{states[i]} {i + 1}. {esc(st['title'])}" for i, st in enumerate(plan)]
+            if extra:
+                lines += ["", esc(extra)]
+            return "\n".join(lines)
+
+        await safe_edit(status, render("هر مرحله یک توکن مصرف می‌کنه."))
+        results = []
+        for i, st in enumerate(plan):
+            kind = charge()
+            if kind is None:
+                states[i] = "⏸"
+                await safe_edit(status, render("🪫 توکنت تموم شد؛ بقیه‌ی مراحل انجام نشد."))
+                break
+            prev = "\n".join(f"- {t}: {r[:TASK_RESULT_LIMIT]}" for t, r in results) or "(هنوز نتیجه‌ای نیست)"
+            msgs = [
+                {"role": "system", "content": system_prompt_for(user_id)},
+                {"role": "user", "content": (
+                    f"هدف کلی: {goal}\n"
+                    f"مرحله {i + 1} از {len(plan)}: {st['title']}\n"
+                    f"دستور این مرحله: {st['instruction']}\n\n"
+                    f"نتایج مراحل قبلی:\n{prev}\n\n"
+                    "فقط همین مرحله رو انجام بده و نتیجه‌ش رو خلاصه و واضح بنویس."
+                )},
+            ]
+            states[i] = "🔄"
+            await safe_edit(status, render())
+            try:
+                out = (await run_agent(msgs, ctx, NullUI()) or "").strip()
+                if not out:
+                    raise ValueError("empty step output")
+            except Exception:
+                log.exception("task step %s failed", i + 1)
+                refund(kind)
+                states[i] = "❌"
+                await safe_edit(status, render("⚠️ این مرحله انجام نشد؛ بقیه‌ی مراحل متوقف شد."))
+                break
+            states[i] = "✅"
+            results.append((st["title"], out))
+        else:
+            await safe_edit(status, render("✅ تموم شد."))
+
+        if results:
+            await bot.send_message(chat_id, "🏁 <b>نتیجه</b>\n\n" + esc(results[-1][1][:3500]))
+        for name, path in ctx["files"]:
+            try:
+                await bot.send_document(chat_id, FSInputFile(path, filename=name))
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    except Exception:
+        log.exception("task failed")
+        await safe_edit(status, "⚠️ اجرای کار با خطا تموم شد.")
+    finally:
+        running_tasks.discard(user_id)
+
+
+@router.message(Command("task"))
+async def cmd_task(message: Message, bot: Bot):
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+    upsert_user(user)
+    row = get_user(user.id)
+    if row["is_banned"] and not is_admin(user.id):
+        log_banned_attempt(user)
+        return
+    if not await is_channel_member(bot, user.id):
+        await message.reply(JOIN_TEXT, reply_markup=join_kb())
+        return
+    if not is_admin(user.id) and rate_limited(user.id):
+        await message.reply("یه کم آروم‌تر! حداکثر ۸ پیام در دقیقه 😤")
+        return
+    goal = (message.text or "").partition(" ")[2].strip()
+    if not goal:
+        await message.reply(
+            "هدفت رو بعد از /task بنویس. مثلاً:\n"
+            "/task نتیجه‌ی جستجو درباره‌ی هوش مصنوعی رو خلاصه کن و ساعت ۱۸ یادم بنداز"
+        )
+        return
+    if user.id in running_tasks:
+        await message.reply("یه کار در حال اجرا داری؛ صبر کن تموم شه.")
+        return
+    running_tasks.add(user.id)
+    status = await message.reply("🧭 در حال ساختن برنامه…")
+    bg = asyncio.create_task(run_task(bot, message.chat.id, user.id, is_admin(user.id), goal, status))
+    task_refs.add(bg)
+    bg.add_done_callback(task_refs.discard)
 
 
 # ---------- حالت‌های ادمین (FSM) ----------
