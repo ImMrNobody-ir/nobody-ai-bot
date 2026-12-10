@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import sqlite3
+import uuid
 from datetime import datetime, timedelta, timezone
 from html import escape as esc
 from html import unescape
@@ -568,6 +569,37 @@ def get_tool_schemas(is_admin_user: bool):
     if is_admin_user:
         out += ADMIN_TOOLS
     return out
+
+
+TASK_OUTPUT_DIR = os.getenv(
+    "TASK_OUTPUT_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+)
+# این ابزار فقط توی اجرای /task داده می‌شه، نه توی گفتگوی عادی
+TASK_FILE_TOOL = _tool(
+    "create_text_file",
+    "Create a plain text or Markdown file with the given content so it can be sent to the user. Use only when the task asks for a file.",
+    {"filename": _STR, "content": _STR},
+    ["filename", "content"],
+)
+
+
+async def _create_text_file(args, ctx):
+    name = re.sub(r"[^\w.\-]+", "_", str(args.get("filename", "")).strip())[:60].strip("._") or "file"
+    if "." not in name:
+        name += ".txt"
+    content = str(args.get("content", ""))[:50000]
+    if not content.strip():
+        return "محتوای فایل خالیه."
+    os.makedirs(TASK_OUTPUT_DIR, exist_ok=True)
+    path = os.path.join(TASK_OUTPUT_DIR, f"{uuid.uuid4().hex}_{name}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    ctx.setdefault("files", []).append((name, path))
+    return f"فایل «{name}» ساخته شد و برای کاربر فرستاده می‌شه."
+
+
+HANDLERS["create_text_file"] = _create_text_file
+TOOL_LABELS["create_text_file"] = "ساخت فایل"
 
 
 async def run_tool(name, args, ctx):
