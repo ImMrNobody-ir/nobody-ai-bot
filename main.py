@@ -23,6 +23,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -73,6 +74,8 @@ AI_MODEL = os.getenv(
     "deepseek-v4.1-flash-1017,claude-haiku-5.5,gpt-6.2-astra,gpt-6-luna,grok-4.7,glm-5.3-flash",
 )
 BANNER = os.getenv("BANNER", "banner.png")  # مسیر فایل یا لینک عکس
+# فونت فارسی برای نوشتن اسم روی بنر (مثلاً Vazirmatn). اگه نباشه، فونت پیش‌فرض (فقط لاتین) استفاده می‌شه
+BANNER_FONT = os.getenv("BANNER_FONT", str(Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Bold.ttf"))
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 # کانال اجباری (مثلاً @mychannel). خالی باشه یعنی غیرفعال
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "").strip()
@@ -778,6 +781,130 @@ def banner_input():
     return None
 
 
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display as _bidi_display
+except ImportError:  # بدون این دو، متن فارسی روی بنر بدون شکل‌دهی نوشته می‌شه
+    arabic_reshaper = None
+    _bidi_display = None
+
+
+def fa(text: str) -> str:
+    """متن فارسی رو برای نوشتن روی عکس آماده می‌کنه (اتصال حروف و جهت)."""
+    if arabic_reshaper is None or _bidi_display is None:
+        return text
+    return _bidi_display(arabic_reshaper.reshape(text))
+
+
+HAS_FA_FONT = Path(BANNER_FONT).is_file()
+
+
+def _t(fa_text: str, en_text: str) -> str:
+    """متن فارسی اگه فونت فارسی هست، وگرنه معادل انگلیسی."""
+    return fa(fa_text) if HAS_FA_FONT else en_text
+
+
+def _font(size: int):
+    try:
+        return ImageFont.truetype(BANNER_FONT, size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
+def _banner_file():
+    for cand in (BANNER, "banner.png", "banner.jpg", "banner.webp"):
+        if cand.startswith("http"):
+            continue
+        p = Path(cand)
+        if not p.is_absolute():
+            p = BASE_DIR / cand
+        if p.is_file():
+            return p
+    return None
+
+
+def _background(W, H):
+    p = _banner_file()
+    if p is not None:
+        # تصویر بنر فقط پس‌زمینه‌ست: محو و تیره می‌شه تا متن‌های خودش دیده نشن
+        img = ImageOps.fit(Image.open(p).convert("RGBA"), (W, H)).filter(ImageFilter.GaussianBlur(26))
+    else:
+        img = Image.new("RGBA", (W, H), (15, 11, 30, 255))
+        grad = ImageDraw.Draw(img)
+        for y in range(H):
+            t = y / H
+            grad.line([(0, y), (W, y)], fill=(int(76 - 61 * t), int(29 - 18 * t), int(149 - 119 * t), 255))
+    shade = Image.new("RGBA", (W, H), (10, 7, 20, 165))  # تیره تا متن روی کارت خوانا بمونه
+    return Image.alpha_composite(img, shade)
+
+
+async def _avatar(bot: Bot, user, size: int):
+    """عکس پروفایل کاربر به شکل دایره. اگه عکس نداشته باشه، حرف اول اسمش."""
+    img = None
+    try:
+        photos = await bot.get_user_profile_photos(user.id, limit=1)
+        if photos.total_count and photos.photos:
+            buf = io.BytesIO()
+            await bot.download(photos.photos[0][-1], destination=buf)
+            img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
+    except Exception:
+        log.exception("avatar fetch failed")
+    if img is None:
+        img = Image.new("RGBA", (size, size), (124, 58, 237, 255))
+        initial = (user.first_name or "?")[:1]
+        ImageDraw.Draw(img).text((size // 2, size // 2), initial, font=_font(size // 2),
+                                 fill=(255, 255, 255, 255), anchor="mm")
+    img = ImageOps.fit(img, (size, size))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    return out
+
+
+async def user_banner(bot: Bot, user):
+    """بنر شخصی کاربر با عکس پروفایل، اسم و توکن‌های امروزش. اگه ساخته نشد None برمی‌گردونه."""
+    try:
+        W, H = 1280, 640
+        canvas = _background(W, H)
+        card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(card).rounded_rectangle(
+            (60, 60, W - 60, H - 60), radius=48,
+            fill=(15, 11, 30, 150), outline=(255, 255, 255, 40), width=2,
+        )
+        canvas = Image.alpha_composite(canvas, card)
+
+        cx, cy, r = 960, 320, 150
+        glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(glow).ellipse((cx - r - 26, cy - r - 26, cx + r + 26, cy + r + 26),
+                                     fill=(244, 114, 182, 160))
+        canvas = Image.alpha_composite(canvas, glow.filter(ImageFilter.GaussianBlur(18)))
+        ring = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(ring).ellipse((cx - r - 12, cy - r - 12, cx + r + 12, cy + r + 12),
+                                     fill=(244, 114, 182, 255))
+        canvas = Image.alpha_composite(canvas, ring)
+        canvas.alpha_composite(await _avatar(bot, user, 2 * r), (cx - r, cy - r))
+
+        daily, _bonus = credits_info(user.id)
+        name = (user.first_name or "دوست")[:18]
+        draw = ImageDraw.Draw(canvas)
+        draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
+        draw.text((110, 285), _t(f"سلام {name}", f"Hi {name}"), font=_font(66), fill=(196, 181, 253, 255))
+        draw.text((110, 380), _t(f"امروز {daily} از {DAILY_CREDITS} توکن",
+                                 f"{daily} of {DAILY_CREDITS} tokens today"), font=_font(40),
+                  fill=(255, 255, 255, 235))
+        draw.text((110, 460), _t("هوش مصنوعی، ابزار و کارهای خودکار",
+                                 "AI chat, tools and automated tasks"), font=_font(34),
+                  fill=(255, 255, 255, 170))
+
+        buf = io.BytesIO()
+        canvas.convert("RGB").save(buf, "PNG")
+        return BufferedInputFile(buf.getvalue(), filename="welcome.png")
+    except Exception:
+        log.exception("user banner failed")
+        return None
+
+
 async def send_screen(message: Message, text, markup):
     media = banner_input()
     if media is None:
@@ -1015,7 +1142,12 @@ async def cmd_start(message: Message):
     if is_admin(message.from_user.id):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
-        await send_screen(message, USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting()), user_home_kb())
+        welcome = USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting())
+        banner = await user_banner(message.bot, message.from_user)
+        if banner is None:
+            await send_screen(message, welcome, user_home_kb())
+        else:
+            await message.answer_photo(photo=banner, caption=welcome, reply_markup=user_home_kb())
 
 
 @router.message(Command("admin"))
