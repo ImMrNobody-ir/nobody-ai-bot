@@ -3,6 +3,7 @@ import base64
 import contextvars
 import csv
 import io
+import random
 import json
 import logging
 import os
@@ -16,7 +17,8 @@ from html import escape as esc
 from pathlib import Path
 
 import httpx
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.types import ReactionTypeEmoji
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.filters import Command, CommandStart
@@ -135,30 +137,75 @@ TOOL_RULES = (
 
 ADMIN_HOME = (
     "🛠 <b>پنل مدیریت</b>\n\n"
-    "کاربرها، آمار، پیام همگانی و تنظیمات مغز من — همه‌چی اینجاست 👇"
+    "👥 کاربرها و آمار\n"
+    "📢 پیام همگانی و خروجی\n"
+    "🧠 پرامپت، مدل و API\n\n"
+    "هر کدوم رو بزنی همون‌جا باز می‌شه 👇"
 )
 USER_WELCOME = (
     "✨ <b>{greet} {name}!</b>\n\n"
-    "من <b>nobody</b> ام؛ یه دستیار هوش‌مصنوعی که هر سوالی داری ازم بپرسی.\n\n"
-    "🔹 جواب سوال‌هات با هوش مصنوعی\n"
-    "🔹 جستجوی وب و خوندن لینک\n"
-    "🔹 ماشین‌حساب فوری و <b>رایگان</b> 🧮\n"
-    "🔹 یادداشت و یادآوری ⏰\n\n"
+    "من <b>nobody</b> ام، دستیار هوش‌مصنوعی تو.\n\n"
+    "<b>چی کار می‌کنم؟</b>\n"
+    "🧠 جواب هر سوالی با هوش مصنوعی\n"
+    "🖼 تحلیل عکس\n"
+    "🔍 جستجوی وب و خوندن لینک\n"
+    "🧮 ماشین‌حساب فوری و <b>رایگان</b>\n"
+    "⏰ یادداشت و یادآوری\n\n"
     "🎟 امروز <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
-    "💬 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
+    "👥 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
 EXAMPLES_TEXT = (
-    "💡 <b>چیا می‌تونی ازم بپرسی؟</b>\n\n"
+    "💡 <b>چی ازم بپرسی؟</b>\n\n"
     "🧮 <code>۲۵ × ۱۸ + ۷۰۰ =</code> (فوری و رایگان)\n"
     "🌦 هوای تهران فردا چطوره؟\n"
     "📝 یه یادداشت بذار: خرید نون و پنیر\n"
     "⏰ ساعت ۲۰ یادم بنداز قرص بخورم\n"
-    "🔗 یه لینک بفرست تا خلاصه‌اش کنم"
+    "🔗 یه لینک بفرست تا خلاصه‌اش کنم\n"
+    "🖼 یه عکس بفرست تا توضیحش بدم"
 )
 
 BOT = None            # بعد از اجرا مقداردهی می‌شه
 BOT_USERNAME = ""
+
+
+REACTIONS_NORMAL = ["👀", "👍", "⚡", "😎", "💯", "🤝"]
+
+
+def pick_reaction(message: Message) -> str:
+    if message.photo:
+        return "🔥"
+    text = (message.text or message.caption or "").strip()
+    if text.startswith("/"):
+        return "⚡"
+    if text.endswith(("؟", "?")):
+        return "🤔"
+    return random.choice(REACTIONS_NORMAL)
+
+
+_reaction_tasks = set()
+
+
+async def _react(message: Message, emoji: str):
+    try:
+        await message.bot.set_message_reaction(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            reaction=[ReactionTypeEmoji(emoji=emoji)],
+        )
+    except Exception:  # توی گروه بدون دسترسی یا پیام‌های قدیمی، بی‌سروصدا رد می‌شه
+        log.debug("reaction failed", exc_info=True)
+
+
+class ReactMiddleware(BaseMiddleware):
+    """به هر پیام کاربر یه ری‌اکشن می‌زنه. تو پس‌زمینه اجرا می‌شه تا جواب ربات کند نشه."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.from_user and not event.from_user.is_bot:
+            task = asyncio.create_task(_react(event, pick_reaction(event)))
+            _reaction_tasks.add(task)
+            task.add_done_callback(_reaction_tasks.discard)
+        return await handler(event, data)
 
 
 class Admin(StatesGroup):
@@ -327,16 +374,47 @@ def refund_credit(uid, kind):
     db_exec(f"UPDATE users SET {col}={col}+1 WHERE id=?", (uid,))
 
 
+SEP = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
+
+
+def card(icon: str, title: str, body: str, footer: str | None = None) -> str:
+    """قالب ثابت همه‌ی صفحه‌ها: آیکون و عنوان، خط جداکننده، بدنه و پاورقی کوچک."""
+    out = f"{icon} <b>{title}</b>\n{SEP}\n{body}"
+    if footer:
+        out += f"\n\n<i>{footer}</i>"
+    return out
+
+
+def bar(value: int, total: int, size: int = 10) -> str:
+    """نوار پیشرفت متنی، مثلاً ▰▰▰▰▰▰▰▱▱▱ برای ۷ از ۱۰."""
+    total = max(total, 1)
+    filled = round(size * max(0, min(value, total)) / total)
+    return "▰" * filled + "▱" * (size - filled)
+
+
+async def keep_typing(bot: Bot, chat_id: int):
+    """تا وقتی ربات داره فکر می‌کنه، «در حال تایپ…» رو زنده نگه می‌داره."""
+    try:
+        while True:
+            await bot.send_chat_action(chat_id, "typing")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        log.debug("typing action failed", exc_info=True)
+
+
 def credits_text(uid):
     if is_admin(uid):
-        return "🎟 سازنده‌ی عزیز، توکنت بی‌نهایته ♾"
+        return card("👑", "توکن‌های سازنده", "توکنت <b>بی‌نهایته</b> ♾\nهر چی می‌خوای بپرس.")
     daily, bonus = credits_info(uid)
-    return (
-        "🎟 <b>توکن‌های تو</b>\n\n"
-        f"امروز: {daily} از {DAILY_CREDITS}\n"
-        f"هدیه: {bonus}\n\n"
-        "هر پیام AI یک توکن می‌خوره. هر روز ساعت ۰۰:۰۰ (تهران) توکن روزانه ریست می‌شه."
+    body = (
+        f"{bar(daily, DAILY_CREDITS)}\n"
+        f"امروز <b>{daily}</b> از {DAILY_CREDITS} توکن\n"
+        f"🎁 هدیه: <b>{bonus}</b>\n\n"
+        "<blockquote>هر پیام هوش مصنوعی یک توکن می‌خوره. توکن روزانه هر شب ساعت ۰۰:۰۰ (تهران) شارژ می‌شه.</blockquote>"
     )
+    return card("🎟", "توکن‌های تو", body)
 
 
 # ---------- کمکی ----------
@@ -671,6 +749,10 @@ async def run_agent(msgs, ctx, ui):
     return content
 
 
+# جواب‌های بلندتر از این حد داخل بلوک جمع‌شونده می‌رن
+LONG_ANSWER = 500
+
+
 class ReplyUI:
     """نمایش زنده‌ی جواب توی یک پیام. پیام وضعیت ابزار هم همین‌جا نشون داده می‌شه."""
 
@@ -693,7 +775,18 @@ class ReplyUI:
         await safe_edit(self.msg, s)
 
     async def finish(self, text, markup=None):
-        await safe_edit(self.msg, esc(text[:2800]), markup)
+        body = esc(text[:2800])
+        if len(text) >= LONG_ANSWER:
+            # جواب بلند: داخل blockquote جمع‌شونده، با یه سربرگ کوچک
+            try:
+                await self.msg.edit_text(
+                    f"🤖 <b>nobody</b>\n<blockquote expandable>{body}</blockquote>",
+                    reply_markup=markup,
+                )
+                return
+            except Exception as e:  # اگه تلگرام این بلوک رو نپذیره، ساده نشون بده
+                log.debug("expandable finish failed: %s", e)
+        await safe_edit(self.msg, body, markup)
 
 
 # ---------- کانال اجباری ----------
@@ -961,10 +1054,10 @@ def feedback_kb(fid):
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats", "primary")],
-        [btn("📢 پیام همگانی", "broadcast", "success"), btn("✏️ پرامپت", "prompt", "success")],
-        [btn("🧠 تغییر مدل", "model", "success"), btn("📤 خروجی CSV", "csv", "primary")],
-        [btn("🔌 انتخاب API", "api", "success")],
-        [btn("💾 بک‌آپ الان", "backup", "primary"), btn("✖️ بستن", "close", "danger")],
+        [btn("📢 پیام همگانی", "broadcast", "success"), btn("📤 خروجی CSV", "csv", "primary")],
+        [btn("✏️ پرامپت", "prompt", "success"), btn("🧠 تغییر مدل", "model", "success")],
+        [btn("🔌 انتخاب API", "api", "success"), btn("💾 بک‌آپ الان", "backup", "primary")],
+        [btn("✖️ بستن", "close", "danger")],
     ])
 
 
@@ -1004,11 +1097,11 @@ def back_kb():
 
 def user_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
-        btn("❓ راهنما", "help", "primary"),
-        btn("🎟 توکن‌هام", "credits", "primary"),
-        btn("🔄 ریست گفتگو", "reset", "danger"),
-    ], [
         btn("💡 نمونه سؤال", "examples", "primary"),
+        btn("🎟 توکن‌هام", "credits", "primary"),
+    ], [
+        btn("❓ راهنما", "help", "primary"),
+        btn("🔄 ریست گفتگو", "reset", "danger"),
     ]])
 
 
@@ -1077,19 +1170,23 @@ def greeting():
 
 
 def help_text():
-    return (
-        "📌 <b>راهنما</b>\n\n"
-        "• توی پیوی هر سوالی بپرس\n"
-        f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا روی پیامم ریپلای بزن\n"
-        "• مثلاً بگو «ساعت ۲۰ یادم بنداز...» یا «یه یادداشت بذار...»\n"
-        "• /tokens ← توکن‌های امروزت\n"
-        "• عبارت ریاضی بفرست (مثلاً ۲۵×۱۸+۷۰۰) تا فوری و رایگان حسابش کنم\n"
-        "• عکس بفرست تا توضیحش بدم یا سؤالی درباره‌ش جواب بدم 🖼\n"
-        "• توی هر چتی @ربات سؤالت رو بنویس (حالت اینلاین)\n"
-        "• /task <هدف> ← کار چندمرحله‌ای خودکار (مثلاً خلاصه بساز و یادآوری بذار)\n"
-        "• /reset ← پاک کردن گفتگو\n"
+    body = (
+        "💬 <b>گفتگو</b>\n"
+        "• هر سوالی توی پیوی بپرس\n"
+        f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا ریپلای بزن\n"
+        "• عکس بفرست تا توضیحش بدم\n\n"
+        "⚡ <b>ابزارها</b>\n"
+        "• عبارت ریاضی ← فوری و رایگان\n"
+        "• «ساعت ۲۰ یادم بنداز…» ← یادآوری\n"
+        "• «یه یادداشت بذار…» ← یادداشت\n"
+        f"• @{BOT_USERNAME} سؤالت ← حالت اینلاین\n"
+        "• /task هدف ← کار چندمرحله‌ای\n\n"
+        "⚙️ <b>دستورها</b>\n"
+        "• /tokens ← توکن‌های امروز\n"
+        "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
+    return card("📌", "راهنما", body)
 
 
 async def show_users(cb: CallbackQuery, page: int):
@@ -1719,7 +1816,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
     msgs += get_history(key)
     msgs.append({"role": "user", "content": user_content})
 
-    placeholder = await message.reply("⏳")
+    placeholder = await message.reply("✨ <i>دارم فکر می‌کنم…</i>")
     ui = ReplyUI(placeholder)
     ctx = {
         "user_id": user.id,
@@ -1727,9 +1824,11 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         "is_admin": is_admin(user.id),
         "bot": bot,
     }
+    typing = asyncio.create_task(keep_typing(bot, message.chat.id))
     try:
         answer = await run_agent(msgs, ctx, ui)
     except Exception:
+        typing.cancel()
         log.exception("agent failed")
         if kind:
             refund_credit(user.id, kind)
@@ -1737,6 +1836,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         await safe_edit(placeholder, err)
         return
 
+    typing.cancel()
     answer = (answer or "").strip()
     if not answer:
         if kind:
@@ -1857,6 +1957,7 @@ async def main():
         admin_log(f"⚠️ فایل بنر پیدا نشد (BANNER={BANNER}). کنار main.py باید banner.png باشه.")
 
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(ReactMiddleware())
     dp.include_router(router)
     await dp.start_polling(BOT)
 
