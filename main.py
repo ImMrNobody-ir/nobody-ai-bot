@@ -497,6 +497,26 @@ async def _image_cf(prompt: str) -> bytes:
     raise RuntimeError(last or "cloudflare failed")
 
 
+async def image_prompt_en(text: str) -> str:
+    """درخواست فارسی رو به یک پرامپت کامل انگلیسی تبدیل می‌کنه. مدل‌های عکس با انگلیسی دقیق‌تر کار می‌کنن."""
+    msgs = [
+        {"role": "system", "content": (
+            "You convert an image request into ONE detailed English prompt for an image generator. "
+            "Keep every detail the user asked for (subject, count, colors, position, style, mood). "
+            "Do not add elements the user did not ask for. If the request is in Persian, translate it faithfully. "
+            "Output only the prompt, in one paragraph, with no quotes and no explanation.")},
+        {"role": "user", "content": text},
+    ]
+    ctx = {"user_id": 0, "chat_id": 0, "is_admin": True, "bot": None, "no_tools": True}
+    try:
+        out = await run_agent(msgs, ctx, NullUI())
+        out = (out or "").strip().strip('"').strip()
+        return out[:900] if out else text
+    except Exception:
+        log.warning("image prompt rewrite failed, using original text")
+        return text
+
+
 async def generate_image(prompt: str) -> bytes:
     """اول xAI، بعد Cloudflare. اگه هیچ‌کدوم جواب نداد، خطا برمی‌گردونه."""
     errors = []
@@ -1653,7 +1673,7 @@ async def cmd_image(message: Message, bot: Bot, command: CommandObject):
     placeholder = await message.answer("🎨 <i>دارم عکسو می‌سازم… چند ثانیه صبر کن</i>")
     typing_task = asyncio.create_task(keep_typing(bot, message.chat.id, "upload_photo"))
     try:
-        data = await generate_image(prompt)
+        data = await generate_image(await image_prompt_en(prompt))
     except Exception:
         log.exception("image generation failed")
         typing_task.cancel()
