@@ -1162,9 +1162,15 @@ async def user_banner(bot: Bot, user):
 
 
 # ---------- کارت‌های تصویری توکن و راهنما ----------
-ASSETS_DIR = BASE_DIR / "assets"
-TOKENS_BG = ASSETS_DIR / "card_tokens.png"
-HELP_BG = ASSETS_DIR / "card_help.png"
+def _asset_path(env_name: str, default_rel: str) -> Path:
+    """مسیر عکس کارت از .env، نسبت به پوشه‌ی main.py. اگه تنظیم نشده باشه، پیش‌فرض."""
+    raw = os.getenv(env_name, default_rel)
+    p = Path(raw)
+    return p if p.is_absolute() else BASE_DIR / p
+
+
+TOKENS_BG = _asset_path("TOKENS_CARD_BG", "assets/card_tokens.png")
+HELP_BG = _asset_path("HELP_CARD_BG", "assets/card_help.png")
 
 # مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
 BAR_X0, BAR_PITCH, BAR_W, BAR_Y0, BAR_Y1 = 170, 51.3, 41, 411, 493
