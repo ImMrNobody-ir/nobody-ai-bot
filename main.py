@@ -212,6 +212,103 @@ class ReactMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+# ---------- روشن/خاموش کردن ربات و قابلیت‌ها ----------
+FEATURES = [
+    ("chat", "💬 گفتگوی متنی"),
+    ("photo", "🖼 تحلیل عکس"),
+    ("voice", "🎙 پیام صوتی"),
+    ("image", "🎨 ساخت عکس"),
+    ("translate", "🌐 ترجمه"),
+    ("quiz", "🎓 معلم خصوصی"),
+    ("task", "⚡ کار خودکار"),
+    ("inline", "🔎 حالت اینلاین"),
+]
+FEATURE_LABELS = dict(FEATURES)
+BOT_OFF_TEXT = "🔌 ربات الان موقتاً خاموشه. به‌زودی برمی‌گرده."
+FEATURE_OFF_TEXT = "🔌 این قابلیت الان خاموشه."
+COMMAND_FEATURE = {"image": "image", "translate": "translate", "quiz": "quiz",
+                   "endquiz": "quiz", "task": "task"}
+
+
+def bot_on() -> bool:
+    return get_setting("bot_power", "1") == "1"
+
+
+def feature_on(name: str) -> bool:
+    return get_setting(f"feat_{name}", "1") == "1"
+
+
+def feature_for_message(message: Message, cur_state) -> str | None:
+    """این پیام به کدوم قابلیت مربوطه؟ None یعنی قابلیت خاصی نداره (مثل /start یا /help)."""
+    if message.voice:
+        return "voice"
+    if message.photo:
+        return "photo"
+    text = (message.text or message.caption or "").strip()
+    if text.startswith("/"):
+        cmd = text.split()[0][1:].split("@")[0].lower()
+        return COMMAND_FEATURE.get(cmd)
+    if not text:
+        return None
+    if cur_state == Tutor.active.state:
+        return "quiz"
+    return "chat"
+
+
+class PowerMiddleware(BaseMiddleware):
+    """وقتی ربات یا یه قابلیت خاموشه، کاربرهای عادی جواب نمی‌گیرن. سازنده همیشه کار می‌کنه."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message):
+            user = event.from_user
+            if user is None or is_admin(user.id):
+                return await handler(event, data)
+            st = data.get("state")
+            cur = await st.get_state() if st else None
+            feat = feature_for_message(event, cur)
+            if not bot_on() or (feat and not feature_on(feat)):
+                if event.chat.type == ChatType.PRIVATE:  # توی گروه ساکت می‌مونیم
+                    await event.answer(BOT_OFF_TEXT if not bot_on() else FEATURE_OFF_TEXT)
+                return None
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery):
+            if event.from_user and not is_admin(event.from_user.id) and not bot_on():
+                await event.answer(BOT_OFF_TEXT, show_alert=True)
+                return None
+            return await handler(event, data)
+        if isinstance(event, InlineQuery):
+            if event.from_user and not is_admin(event.from_user.id) and (
+                    not bot_on() or not feature_on("inline")):
+                await event.answer([], cache_time=1, is_personal=True)
+                return None
+            return await handler(event, data)
+        return await handler(event, data)
+
+
+def features_text() -> str:
+    power = "🟢 روشنه" if bot_on() else "🔴 خاموشه"
+    lines = [f"{'✅' if feature_on(k) else '⛔'} {label}" for k, label in FEATURES]
+    return card("🎛", "امکانات ربات", f"وضعیت ربات: <b>{power}</b>\n\n" + "\n".join(lines),
+                "روی هر قابلیت بزن تا روشن یا خاموش بشه.")
+
+
+def features_kb():
+    items = [btn(f"{'✅' if feature_on(k) else '⛔'} {label}", f"feat:{k}",
+                 "success" if feature_on(k) else "danger") for k, label in FEATURES]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([btn("🔴 خاموش کردن ربات" if bot_on() else "🟢 روشن کردن ربات", "power",
+                     "danger" if bot_on() else "success")])
+    rows.append([btn("🔙 بازگشت", "home", "primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def refresh_features(cb: CallbackQuery):
+    try:
+        await cb.message.edit_text(features_text(), reply_markup=features_kb())
+    except Exception:
+        pass
+
+
 class Admin(StatesGroup):
     broadcast = State()
     dm = State()
@@ -1388,6 +1485,7 @@ def admin_kb():
         [btn("📢 پیام همگانی", "broadcast", "success"), btn("📤 خروجی CSV", "csv", "primary")],
         [btn("✏️ پرامپت", "prompt", "success"), btn("🧠 تغییر مدل", "model", "success")],
         [btn("🔌 انتخاب API", "api", "success"), btn("💾 بک‌آپ الان", "backup", "primary")],
+        [btn("🎛 امکانات و روشن/خاموش", "features", "primary")],
         [btn("✖️ بستن", "close", "danger")],
     ])
 
@@ -2081,6 +2179,24 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
             "یا <code>default</code> برای برگشت به لیست پیش‌فرض"
         )
 
+    elif action == "features":
+        await cb.message.answer(features_text(), reply_markup=features_kb())
+
+    elif action == "feat":
+        if arg in FEATURE_LABELS:
+            new = "0" if feature_on(arg) else "1"
+            set_setting(f"feat_{arg}", new)
+            admin_log(f"{FEATURE_LABELS[arg]}: {'روشن ✅' if new == '1' else 'خاموش ⛔'}")
+            await cb.answer("ثبت شد ✅")
+        await refresh_features(cb)
+
+    elif action == "power":
+        new = "0" if bot_on() else "1"
+        set_setting("bot_power", new)
+        admin_log("ربات روشن شد 🟢" if new == "1" else "ربات خاموش شد 🔴")
+        await cb.answer("ثبت شد ✅")
+        await refresh_features(cb)
+
     elif action == "close":
         await cb.message.delete()
 
@@ -2550,6 +2666,9 @@ async def main():
         admin_log(f"⚠️ فایل بنر پیدا نشد (BANNER={BANNER}). کنار main.py باید banner.png باشه.")
 
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(PowerMiddleware())
+    dp.callback_query.outer_middleware(PowerMiddleware())
+    dp.inline_query.outer_middleware(PowerMiddleware())
     dp.message.outer_middleware(ReactMiddleware())
     dp.include_router(router)
     await dp.start_polling(BOT)
