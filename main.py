@@ -25,7 +25,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -226,7 +226,7 @@ FEATURES = [
 FEATURE_LABELS = dict(FEATURES)
 BOT_OFF_TEXT = "🔌 ربات الان موقتاً خاموشه. به‌زودی برمی‌گرده."
 FEATURE_OFF_TEXT = "🔌 این قابلیت الان خاموشه."
-COMMAND_FEATURE = {"image": "image", "translate": "translate", "quiz": "quiz",
+COMMAND_FEATURE = {"enhance": "photo", "image": "image", "translate": "translate", "quiz": "quiz",
                    "endquiz": "quiz", "task": "task"}
 
 
@@ -1615,6 +1615,7 @@ def help_text():
         "• 🎙 پیام صوتی بفرست، جوابش رو می‌دم\n"
         "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
+        "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
         "• /image توضیح ← ساخت عکس (۵ توکن، ۲ بار در هفته)\n"
         "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
@@ -2413,6 +2414,70 @@ async def chat(message: Message, bot: Bot):
     if text is None:
         return
     await handle_question(message, bot, text)
+
+
+# ---------- بهتر کردن کیفیت عکس ----------
+ENHANCE_TOKEN_COST = int(os.getenv("ENHANCE_TOKEN_COST", "2"))
+MAX_ENHANCE_SIDE = 3000
+
+
+def enhance_image_bytes(data: bytes) -> bytes:
+    """کیفیت عکس رو با پردازش عادی بالا می‌بره: نویز کم، کنتراست و رنگ بهتر، دو برابر بزرگ‌تر، و شارپ."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    w, h = img.size
+    if max(w, h) > MAX_ENHANCE_SIDE:
+        ratio = MAX_ENHANCE_SIDE / max(w, h)
+        img = img.resize((round(w * ratio), round(h * ratio)), Image.LANCZOS)
+        w, h = img.size
+    if max(w, h) <= 1500:
+        img = img.resize((w * 2, h * 2), Image.LANCZOS)
+    img = img.filter(ImageFilter.MedianFilter(3))
+    img = ImageEnhance.Contrast(img).enhance(1.12)
+    img = ImageEnhance.Color(img).enhance(1.08)
+    img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=110, threshold=3))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=95, optimize=True)
+    return out.getvalue()
+
+
+@router.message(Command("enhance"))
+async def cmd_enhance(message: Message, bot: Bot):
+    src = message if message.photo else message.reply_to_message
+    if src is None or not src.photo:
+        await message.reply("عکس رو بفرست و توی کپشنش /enhance بنویس، یا روی یه عکس ریپلای بزن و /enhance بنویس.")
+        return
+    if not await precheck(message, bot):
+        return
+    photo = src.photo[-1]
+    if (photo.file_size or 0) > MAX_IMAGE_BYTES:
+        await message.reply("عکس بزرگ‌تر از ۵ مگابایته. یه نسخه‌ی کوچک‌تر بفرست.")
+        return
+    admin = is_admin(message.from_user.id)
+    spent = None
+    if not admin:
+        spent = spend_credits(message.from_user.id, ENHANCE_TOKEN_COST)
+        if spent is None:
+            await message.reply(f"🎟 بهتر کردن عکس {ENHANCE_TOKEN_COST} توکن می‌خواد و الان توکن کافی نداری.")
+            return
+    status = await message.reply("✨ <i>دارم کیفیت عکسو بالا می‌برم…</i>")
+    try:
+        buf = io.BytesIO()
+        await bot.download(photo, destination=buf)
+        out = await asyncio.to_thread(enhance_image_bytes, buf.getvalue())
+    except Exception:
+        log.exception("enhance failed")
+        if spent is not None:
+            refund_credits(message.from_user.id, spent)
+        await safe_edit(status, "⚠️ نتونستم این عکس رو پردازش کنم و توکنت برگشت. یه عکس دیگه امتحان کن.")
+        return
+    await message.answer_photo(BufferedInputFile(out, filename="enhanced.jpg"),
+                               caption="✨ کیفیت عکس بالاتر رفت")
+    await message.answer_document(BufferedInputFile(out, filename="enhanced.jpg"),
+                                  caption="📎 نسخه‌ی کامل بدون فشرده‌سازی تلگرام")
+    try:
+        await status.delete()
+    except Exception:
+        pass
 
 
 @router.message(F.photo)
