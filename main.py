@@ -873,7 +873,10 @@ async def stream_round(messages, tools, ui):
 
 async def run_agent(msgs, ctx, ui):
     """حلقه‌ی ایجنت: مدل ابزار می‌خواد، ما اجرا می‌کنیم، نتیجه رو می‌فرستیم، تا جواب نهایی."""
-    schemas = ctx.get("tools") or get_tool_schemas(ctx["is_admin"])
+    if ctx.get("no_tools"):
+        schemas = None
+    else:
+        schemas = ctx.get("tools") or get_tool_schemas(ctx["is_admin"])
     for _ in range(MAX_STEPS):
         try:
             content, calls = await stream_round(msgs, schemas, ui)
@@ -1491,6 +1494,9 @@ def help_text():
         "• /task هدف ← کار چندمرحله‌ای\n\n"
         "⚙️ <b>دستورها</b>\n"
         "• /tokens ← توکن‌های امروز\n"
+        "• 🎙 پیام صوتی بفرست، جوابش رو می‌دم\n"
+        "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
+        "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
         "• /image توضیح ← ساخت عکس (۵ توکن، ۲ بار در هفته)\n"
         "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
@@ -2057,6 +2063,205 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
     elif action == "close":
         await cb.message.delete()
+
+
+# ---------- پیام صوتی، ترجمه و معلم خصوصی ----------
+GROQ_TRANSCRIBE_MODEL = os.getenv("GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-turbo")
+MAX_VOICE_SECONDS = 120
+TRANSLATE_NAMES = {"fa": "فارسی", "en": "انگلیسی", "ar": "عربی", "tr": "ترکی", "ru": "روسی"}
+TRANSLATE_EN = {"fa": "Persian", "en": "English", "ar": "Arabic", "tr": "Turkish", "ru": "Russian"}
+TUTOR_SYSTEM = (
+    "تو یه معلم خصوصی صبور و دقیق هستی درباره‌ی موضوع: {topic}. "
+    "هر بار اگه شاگرد جواب داده، کوتاه بگو درست بود یا نه و دلیلش چی بود. "
+    "بعد یه سؤال بعدی بپرس، کمی سخت‌تر از قبل. فارسی، کوتاه و دوستانه. "
+    "اگه شاگرد گفت «تمام» یا «بس»، جمع‌بندی و نمره از ۱۰ بده."
+)
+
+
+class Tutor(StatesGroup):
+    active = State()
+
+
+def _is_reply_to_bot(message: Message, bot: Bot) -> bool:
+    r = message.reply_to_message
+    return bool(r and r.from_user and r.from_user.id == bot.id)
+
+
+async def precheck(message: Message, bot: Bot, rate: bool = True) -> bool:
+    """بن، کانال و (اختیاری) سقف پیام، قبل از هر کار که توکن یا هزینه داره."""
+    user = message.from_user
+    if user is None or user.is_bot:
+        return False
+    upsert_user(user)
+    row = get_user(user.id)
+    if row["is_banned"] and not is_admin(user.id):
+        return False
+    if not await is_channel_member(bot, user.id):
+        await message.reply(JOIN_TEXT, reply_markup=join_kb())
+        return False
+    if rate and not is_admin(user.id) and rate_limited(user.id):
+        await message.reply("یه کم آروم‌تر! حداکثر ۸ پیام در دقیقه 😤")
+        return False
+    return True
+
+
+async def run_once(message: Message, bot: Bot, msgs: list, header: str = "") -> str | None:
+    """یه جواب مدل بدون تاریخچه و بدون ابزار: یک توکن، نمایش زنده، و برگشت توکن اگه جواب نرسید."""
+    user = message.from_user
+    admin = is_admin(user.id)
+    kind = None
+    if not admin:
+        kind = spend_credit(user.id)
+        if kind is None:
+            await message.reply(f"🎟 توکنت تموم شده. فردا ساعت ۰۰:۰۰ دوباره {DAILY_CREDITS} توکن می‌گیری.")
+            return None
+    placeholder = await message.reply("✨ <i>دارم فکر می‌کنم…</i>")
+    ui = ReplyUI(placeholder)
+    ctx = {"user_id": user.id, "chat_id": message.chat.id, "is_admin": admin, "bot": bot, "no_tools": True}
+    typing_task = asyncio.create_task(keep_typing(bot, message.chat.id))
+    try:
+        answer = await run_agent(msgs, ctx, ui)
+    except Exception:
+        log.exception("run_once failed")
+        typing_task.cancel()
+        if kind:
+            refund_credit(user.id, kind)
+        await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
+        return None
+    typing_task.cancel()
+    answer = (answer or "").strip()
+    if not answer:
+        if kind:
+            refund_credit(user.id, kind)
+        await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره امتحان کن.")
+        return None
+    await ui.finish(f"{header}\n\n{answer}" if header else answer)
+    return answer
+
+
+async def transcribe_voice(bot: Bot, voice) -> str:
+    """ویس تلگرام رو با Whisper روی Groq به متن تبدیل می‌کنه."""
+    if not GROQ_API_KEYS:
+        raise RuntimeError("groq is not configured")
+    buf = io.BytesIO()
+    await bot.download(voice, destination=buf)
+    audio = buf.getvalue()
+    last = ""
+    for key in key_order({"name": "groq_stt", "keys": GROQ_API_KEYS}):
+        r = await get_http().post(
+            f"{GROQ_BASE_URL}/audio/transcriptions",
+            headers={"Authorization": f"Bearer {key}"},
+            files={"file": ("voice.ogg", audio, "audio/ogg")},
+            data={"model": GROQ_TRANSCRIBE_MODEL, "response_format": "json"},
+            timeout=60,
+        )
+        if r.status_code in KEY_COOLDOWN_SECONDS:
+            mark_key_bad(key, KEY_COOLDOWN_SECONDS[r.status_code])
+        if r.status_code == 200:
+            return (r.json().get("text") or "").strip()
+        last = f"HTTP {r.status_code}: {r.text[:200]}"
+    raise RuntimeError(last or "groq transcription failed")
+
+
+@router.message(F.voice)
+async def voice_chat(message: Message, bot: Bot):
+    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not _is_reply_to_bot(message, bot):
+        return
+    if not await precheck(message, bot, rate=False):  # سقف پیام تو handle_question حساب می‌شه
+        return
+    if (message.voice.duration or 0) > MAX_VOICE_SECONDS:
+        await message.reply("ویست از ۲ دقیقه بلندتره. کوتاه‌ترش کن یا متنش رو بنویس.")
+        return
+    status = await message.reply("🎙 <i>دارم صدات رو می‌شنوم…</i>")
+    try:
+        text = await transcribe_voice(bot, message.voice)
+    except Exception:
+        log.exception("voice transcription failed")
+        await safe_edit(status, "⚠️ نتونستم صدات رو به متن تبدیل کنم. دوباره بفرست یا متنش رو بنویس.")
+        return
+    if not text:
+        await safe_edit(status, "🎙 توی ویس چیزی نشنیدم. دوباره بفرست.")
+        return
+    await safe_edit(status, f"🎙 <i>{esc(text)}</i>")
+    await handle_question(message, bot, text)
+
+
+def translate_target(args: str, text: str) -> str:
+    """زبان مقصد: اگه کاربر گفته، همون؛ وگرنه متن فارسی→انگلیسی و بقیه→فارسی."""
+    code = (args or "").strip().lower()
+    if code in TRANSLATE_NAMES:
+        return code
+    return "en" if re.search(r"[\u0600-\u06FF]", text) else "fa"
+
+
+@router.message(Command("translate"))
+async def cmd_translate(message: Message, bot: Bot, command: CommandObject):
+    if not await precheck(message, bot):
+        return
+    src = message.reply_to_message
+    text = ((src.text or src.caption) if src else "") or ""
+    text = text.strip()
+    if not text:
+        await message.reply("روی پیامی که می‌خوای ریپلای بزن و بنویس /translate\nزبان مقصد هم می‌تونی بدی: /translate en")
+        return
+    if len(text) > 2000:
+        await message.reply("متن خیلی بلنده؛ تا ۲۰۰۰ کاراکتر ترجمه می‌کنم.")
+        return
+    code = translate_target(command.args, text)
+    msgs = [
+        {"role": "system", "content": "You are a precise translator. Reply with only the translation, no notes, no quotes."},
+        {"role": "user", "content": f"Translate this into {TRANSLATE_EN[code]}:\n\n{text}"},
+    ]
+    await run_once(message, bot, msgs, header=f"🌐 ترجمه به {TRANSLATE_NAMES[code]}:")
+
+
+@router.message(Command("quiz"))
+async def cmd_quiz(message: Message, bot: Bot, command: CommandObject, state: FSMContext):
+    if not await precheck(message, bot):
+        return
+    topic = (command.args or "").strip()
+    if not topic:
+        await message.reply("موضوع رو بنویس، مثلاً: /quiz تاریخ ایران\nبا /endquiz تمومش کن.")
+        return
+    if len(topic) > 100:
+        await message.reply("موضوع رو کوتاه‌تر بنویس (تا ۱۰۰ کاراکتر).")
+        return
+    first = "سؤال اول رو بپرس."
+    msgs = [{"role": "system", "content": TUTOR_SYSTEM.format(topic=topic)},
+            {"role": "user", "content": first}]
+    answer = await run_once(message, bot, msgs, header=f"🎓 معلم خصوصی · {topic}")
+    if answer is None:
+        return
+    await state.set_state(Tutor.active)
+    await state.update_data(topic=topic, history=[
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": answer},
+    ])
+
+
+@router.message(Tutor.active, F.text)
+async def tutor_answer(message: Message, bot: Bot, state: FSMContext):
+    text = message.text.strip()
+    if text.startswith("/"):
+        return
+    if not await precheck(message, bot):
+        return
+    data = await state.get_data()
+    history = data.get("history", [])
+    msgs = ([{"role": "system", "content": TUTOR_SYSTEM.format(topic=data.get("topic", ""))}]
+            + history + [{"role": "user", "content": text}])
+    answer = await run_once(message, bot, msgs, header="🎓 معلم")
+    if answer is None:
+        return
+    history = (history + [{"role": "user", "content": text},
+                          {"role": "assistant", "content": answer}])[-12:]
+    await state.update_data(history=history)
+
+
+@router.message(Command("endquiz"))
+async def cmd_endquiz(message: Message, state: FSMContext):
+    await state.clear()
+    await message.reply("🎓 حالت معلم تموم شد. هر وقت خواستی /quiz بزن.")
 
 
 # ---------- چت با ایجنت (پیوی و گروه) ----------
