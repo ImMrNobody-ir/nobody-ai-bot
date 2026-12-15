@@ -998,6 +998,145 @@ async def user_banner(bot: Bot, user):
         return None
 
 
+# ---------- کارت‌های تصویری توکن و راهنما ----------
+ASSETS_DIR = BASE_DIR / "assets"
+TOKENS_BG = ASSETS_DIR / "card_tokens.png"
+HELP_BG = ASSETS_DIR / "card_help.png"
+
+# مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
+BAR_X0, BAR_PITCH, BAR_W, BAR_Y0, BAR_Y1 = 170, 51.3, 41, 411, 493
+RING_CX, RING_CY, RING_R, RING_WIDTH = 930, 320, 163, 20
+AVATAR_R = 122
+TEXT_X = 170
+HELP_ITEMS = [
+    ("گفتگو با هوش مصنوعی", "AI chat"),
+    ("ماشین‌حساب رایگان", "Free calculator"),
+    ("یادآوری و یادداشت", "Reminders & notes"),
+    ("تحلیل عکس", "Image analysis"),
+    ("کار خودکار با /task", "Automated tasks (/task)"),
+]
+
+
+def _mix(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+PURPLE, PINK = (124, 58, 237), (244, 114, 182)
+
+
+def _erase_bar(img):
+    """نوار از پیش‌کشیده‌ی تصویر رو با رنگ پس‌زمینه پاک می‌کنه تا نوار واقعی کاربر نشون داده بشه."""
+    for x in range(160, 682):
+        top, bottom = img.getpixel((x, 402)), img.getpixel((x, 503))
+        for y in range(405, 500):
+            img.putpixel((x, y), _mix(top, bottom, (y - 405) / 95) + (255,))
+
+
+def _draw_bar(img, filled, total):
+    w, h = round(BAR_W), BAR_Y1 - BAR_Y0
+    grad = Image.new("RGBA", (w, h))
+    gd = ImageDraw.Draw(grad)
+    for y in range(h):
+        gd.line([(0, y), (w, y)], fill=_mix(PURPLE, PINK, y / max(h - 1, 1)) + (255,))
+    shape = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(shape).rounded_rectangle((0, 0, w - 1, h - 1), radius=12, fill=255)
+    d = ImageDraw.Draw(img)
+    for i in range(total):
+        x = round(BAR_X0 + i * BAR_PITCH)
+        if i < filled:
+            img.paste(grad, (x, BAR_Y0), shape)
+        else:
+            d.rounded_rectangle((x, BAR_Y0, x + w, BAR_Y1), radius=12, outline=(96, 88, 120, 255), width=2)
+
+
+def _draw_ring(img, frac):
+    """حلقه‌ی پیشرفت از بالا، به‌اندازه‌ی توکن‌های باقی‌مونده."""
+    if frac <= 0:
+        return
+    S = RING_R * 2 + 40
+    c = S // 2
+    box = (c - RING_R, c - RING_R, c + RING_R, c + RING_R)
+    mask = Image.new("L", (S, S), 0)
+    md = ImageDraw.Draw(mask)
+    if frac >= 1:
+        md.ellipse(box, outline=255, width=RING_WIDTH)
+    else:
+        md.arc(box, start=-90, end=-90 + 360 * frac, fill=255, width=RING_WIDTH)
+    grad = Image.new("RGBA", (S, S))
+    gd = ImageDraw.Draw(grad)
+    for x in range(S):
+        gd.line([(x, 0), (x, S - 1)], fill=_mix(PURPLE, PINK, x / (S - 1)) + (255,))
+    glow = mask.filter(ImageFilter.GaussianBlur(7)).point(lambda v: int(v * 0.5))
+    img.paste(Image.new("RGBA", (S, S), PINK + (255,)), (RING_CX - c, RING_CY - c), glow)
+    img.paste(grad, (RING_CX - c, RING_CY - c), mask)
+
+
+def _card_bytes(img, name):
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "PNG")
+    return BufferedInputFile(buf.getvalue(), filename=name)
+
+
+async def tokens_card_file(bot: Bot, user):
+    """کارت توکن: عکس پروفایل، اسم، نوار و حلقه‌ی پیشرفت واقعی. اگه نشد None."""
+    if not TOKENS_BG.is_file():
+        return None
+    try:
+        img = Image.open(TOKENS_BG).convert("RGBA")
+        daily, _bonus = credits_info(user.id)
+        _erase_bar(img)
+        _draw_bar(img, daily, DAILY_CREDITS)
+        _draw_ring(img, daily / max(DAILY_CREDITS, 1))
+        avatar = await _avatar(bot, user, 2 * AVATAR_R)
+        img.alpha_composite(avatar, (RING_CX - AVATAR_R, RING_CY - AVATAR_R))
+        d = ImageDraw.Draw(img)
+        name = (user.first_name or "دوست")[:18]
+        d.text((TEXT_X, 130), "nobody", font=_font(96), fill=(255, 255, 255, 255))
+        d.text((TEXT_X, 250), _t(f"سلام {name}", f"Hi {name}"), font=_font(56), fill=(196, 181, 253, 255))
+        d.text((TEXT_X, 330), _t(f"امروز {daily} از {DAILY_CREDITS} توکن",
+                                 f"{daily} of {DAILY_CREDITS} tokens today"),
+               font=_font(40), fill=(255, 255, 255, 235))
+        return _card_bytes(img, "tokens.png")
+    except Exception:
+        log.exception("tokens card failed")
+        return None
+
+
+def help_card_file():
+    """کارت راهنما: شبکه‌ی آیکون‌ها از تصویر، و فهرست امکانات کنارش."""
+    if not HELP_BG.is_file():
+        return None
+    try:
+        img = Image.open(HELP_BG).convert("RGBA")
+        d = ImageDraw.Draw(img)
+        d.text((130, 135), _t("راهنما", "Help"), font=_font(64), fill=(255, 255, 255, 255))
+        for i, (fa_txt, en_txt) in enumerate(HELP_ITEMS):
+            y = 240 + i * 62
+            d.text((130, y), _t(f"{i + 1}. {fa_txt}", f"{i + 1}. {en_txt}"),
+                   font=_font(34), fill=(230, 225, 245, 255))
+        return _card_bytes(img, "help.png")
+    except Exception:
+        log.exception("help card failed")
+        return None
+
+
+async def send_credits(target: Message, user):
+    text = credits_text(user.id)
+    card = None if is_admin(user.id) else await tokens_card_file(target.bot, user)
+    if card is not None:
+        await target.answer_photo(card, caption=text)
+    else:
+        await target.answer(text)
+
+
+async def send_help(target: Message):
+    card = help_card_file()
+    if card is not None:
+        await target.answer_photo(card, caption=help_text())
+    else:
+        await target.answer(help_text())
+
+
 async def send_screen(message: Message, text, markup):
     media = banner_input()
     if media is None:
@@ -1274,13 +1413,13 @@ async def cmd_stats(message: Message):
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
-    await message.answer(help_text())
+    await send_help(message)
 
 
 @router.message(Command("tokens"))
 async def cmd_tokens(message: Message):
     upsert_user(message.from_user)
-    await message.answer(credits_text(message.from_user.id))
+    await send_credits(message, message.from_user)
 
 
 # ---------- وظایف چندمرحله‌ای (/task) ----------
@@ -1522,7 +1661,7 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     # ----- دکمه‌های عمومی (همه می‌تونن بزنن) -----
     if action == "help":
         await cb.answer()
-        await cb.message.answer(help_text())
+        await send_help(cb.message)
         return
 
     if action == "examples":
@@ -1532,7 +1671,7 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
     if action == "credits":
         await cb.answer()
-        await cb.message.answer(credits_text(cb.from_user.id))
+        await send_credits(cb.message, cb.from_user)
         return
 
     if action == "reset":
