@@ -12,7 +12,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import escape as esc
 from pathlib import Path
 
@@ -21,7 +21,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.types import ReactionTypeEmoji
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -143,14 +143,16 @@ ADMIN_HOME = (
     "هر کدوم رو بزنی همون‌جا باز می‌شه 👇"
 )
 USER_WELCOME = (
-    "✨ <b>{greet} {name}!</b>\n\n"
+    "{icon} <b>{greet} {name}!</b>\n"
+    "<i>🎨 تم امروزت: {theme}</i>\n\n"
     "من <b>nobody</b> ام، دستیار هوش‌مصنوعی تو.\n\n"
     "<b>چی کار می‌کنم؟</b>\n"
     "🧠 جواب هر سوالی با هوش مصنوعی\n"
     "🖼 تحلیل عکس\n"
     "🔍 جستجوی وب و خوندن لینک\n"
     "🧮 ماشین‌حساب فوری و <b>رایگان</b>\n"
-    "⏰ یادداشت و یادآوری\n\n"
+    "⏰ یادداشت و یادآوری\n"
+    "🎨 ساخت عکس با /image\n\n"
     "🎟 امروز <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
     "👥 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
 )
@@ -180,6 +182,8 @@ def pick_reaction(message: Message) -> str:
         return "⚡"
     if text.endswith(("؟", "?")):
         return "🤔"
+    if message.from_user:
+        return random.choice(user_theme(message.from_user.id)["react"])
     return random.choice(REACTIONS_NORMAL)
 
 
@@ -243,6 +247,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS image_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS feedback (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -331,7 +340,8 @@ def migrate_credits():
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     for name, ddl in (("daily_left", "INTEGER DEFAULT 0"),
                       ("bonus", "INTEGER DEFAULT 0"),
-                      ("credits_day", "TEXT")):
+                      ("credits_day", "TEXT"),
+                      ("theme", "INTEGER DEFAULT 0")):
         if name not in cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
     conn.commit()
@@ -374,6 +384,150 @@ def refund_credit(uid, kind):
     db_exec(f"UPDATE users SET {col}={col}+1 WHERE id=?", (uid,))
 
 
+# ---------- تم ایموجی: هر /start یکی جلو می‌ره ----------
+THEMES = [
+    {"name": "نئون", "welcome": "⚡", "card": "💎", "react": ["⚡", "🔥", "💯", "😎"]},
+    {"name": "طبیعت", "welcome": "🌿", "card": "🍀", "react": ["🍓", "👌", "🕊", "🦄"]},
+    {"name": "فضا", "welcome": "🚀", "card": "🪐", "react": ["🤯", "👾", "👀", "🫡"]},
+    {"name": "شیرینی", "welcome": "🍭", "card": "🧁", "react": ["😍", "🥰", "💘", "🤩"]},
+]
+_theme_cache: dict[int, int] = {}
+
+
+def _theme_index_from_db(uid) -> int:
+    row = db_run("SELECT theme FROM users WHERE id=?", (uid,), "one")
+    return int(row["theme"] or 0) % len(THEMES) if row else 0
+
+
+def user_theme(uid) -> dict:
+    if uid not in _theme_cache:
+        _theme_cache[uid] = _theme_index_from_db(uid)
+    return THEMES[_theme_cache[uid]]
+
+
+def rotate_theme(uid) -> dict:
+    new = (_theme_index_from_db(uid) + 1) % len(THEMES)
+    db_exec("UPDATE users SET theme=? WHERE id=?", (new, uid))
+    _theme_cache[uid] = new
+    return THEMES[new]
+
+
+# ---------- توکن و سقف هفتگی ساخت عکس ----------
+def spend_credits(uid, n: int):
+    """n توکن کم می‌کنه؛ اول روزانه، بعد هدیه. برمی‌گردونه (از_روزانه, از_هدیه) یا None اگه کافی نبود."""
+    ensure_credits(uid)
+    r = db_run("SELECT daily_left, bonus FROM users WHERE id=?", (uid,), "one")
+    if r is None or r["daily_left"] + r["bonus"] < n:
+        return None
+    from_daily = min(r["daily_left"], n)
+    from_bonus = n - from_daily
+    db_exec("UPDATE users SET daily_left=daily_left-?, bonus=bonus-? WHERE id=?", (from_daily, from_bonus, uid))
+    return from_daily, from_bonus
+
+
+def refund_credits(uid, spent):
+    daily, bonus = spent
+    db_exec("UPDATE users SET daily_left=daily_left+?, bonus=bonus+? WHERE id=?", (daily, bonus, uid))
+
+
+def _week_start() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def images_used_week(uid) -> int:
+    r = db_run("SELECT COUNT(*) AS c FROM image_log WHERE user_id=? AND created_at>=?",
+               (uid, _week_start()), "one")
+    return int(r["c"]) if r else 0
+
+
+def images_reset_text(uid) -> str:
+    """کی دوباره می‌تونه عکس بسازه: هفت روز بعد از اولین عکسِ این هفته."""
+    r = db_run("SELECT MIN(created_at) AS m FROM image_log WHERE user_id=? AND created_at>=?",
+               (uid, _week_start()), "one")
+    if not r or not r["m"]:
+        return "—"
+    first = datetime.strptime(r["m"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return (first + timedelta(days=7)).astimezone(TEHRAN).strftime("%Y-%m-%d ساعت %H:%M")
+
+
+def log_image(uid):
+    db_exec("INSERT INTO image_log (user_id) VALUES (?)", (uid,))
+
+
+async def _image_xai(prompt: str) -> bytes:
+    last = ""
+    for key in key_order({"name": "xai_image", "keys": XAI_API_KEYS}):
+        r = await get_http().post(
+            f"{XAI_BASE_URL}/images/generations",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": IMAGE_MODEL_XAI, "prompt": prompt, "n": 1, "response_format": "b64_json"},
+            timeout=90,
+        )
+        if r.status_code in KEY_COOLDOWN_SECONDS:
+            mark_key_bad(key, KEY_COOLDOWN_SECONDS[r.status_code])
+        if r.status_code == 200:
+            item = r.json()["data"][0]
+            if item.get("b64_json"):
+                return base64.b64decode(item["b64_json"])
+            if item.get("url"):
+                img = await get_http().get(item["url"], timeout=60)
+                img.raise_for_status()
+                return img.content
+            raise RuntimeError("xai image response was empty")
+        last = f"HTTP {r.status_code}: {r.text[:200]}"
+    raise RuntimeError(last or "xai failed")
+
+
+async def _image_cf(prompt: str) -> bytes:
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{IMAGE_MODEL_CF}"
+    last = ""
+    for key in key_order({"name": "cf_image", "keys": CF_API_KEYS}):
+        r = await get_http().post(url, headers={"Authorization": f"Bearer {key}"},
+                                  json={"prompt": prompt}, timeout=90)
+        if r.status_code in KEY_COOLDOWN_SECONDS:
+            mark_key_bad(key, KEY_COOLDOWN_SECONDS[r.status_code])
+        if r.status_code == 200:
+            if r.headers.get("content-type", "").startswith("image/"):
+                return r.content
+            res = r.json().get("result", {})
+            if res.get("image"):
+                return base64.b64decode(res["image"])
+            raise RuntimeError("cloudflare image response was empty")
+        last = f"HTTP {r.status_code}: {r.text[:200]}"
+    raise RuntimeError(last or "cloudflare failed")
+
+
+async def generate_image(prompt: str) -> bytes:
+    """اول xAI، بعد Cloudflare. اگه هیچ‌کدوم جواب نداد، خطا برمی‌گردونه."""
+    errors = []
+    if XAI_API_KEYS:
+        try:
+            return await _image_xai(prompt)
+        except Exception as e:
+            errors.append(f"xai: {e}")
+            log.warning("xai image failed: %s", e)
+    if CF_ACCOUNT_ID and CF_API_KEYS:
+        try:
+            return await _image_cf(prompt)
+        except Exception as e:
+            errors.append(f"cloudflare: {e}")
+            log.warning("cloudflare image failed: %s", e)
+    raise RuntimeError("; ".join(errors) or "no image provider configured")
+
+
+def image_info_body(uid) -> str:
+    if is_admin(uid):
+        return ("ساخت عکس با توضیحت:\n<code>/image یه گربه‌ی فضانورد روی ماه</code>\n\n"
+                "توکن و سقف هفتگی برای تو نداره ♾")
+    left = max(IMAGE_WEEKLY_LIMIT - images_used_week(uid), 0)
+    return (
+        "ساخت عکس با توضیحت:\n<code>/image یه گربه‌ی فضانورد روی ماه</code>\n\n"
+        f"💎 هزینه: <b>{IMAGE_TOKEN_COST}</b> توکن\n"
+        f"📅 سقف: <b>{IMAGE_WEEKLY_LIMIT}</b> عکس در هفته\n"
+        f"✅ این هفته مونده: <b>{left}</b>"
+    )
+
+
 SEP = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
 
 
@@ -392,11 +546,11 @@ def bar(value: int, total: int, size: int = 10) -> str:
     return "▰" * filled + "▱" * (size - filled)
 
 
-async def keep_typing(bot: Bot, chat_id: int):
+async def keep_typing(bot: Bot, chat_id: int, action: str = "typing"):
     """تا وقتی ربات داره فکر می‌کنه، «در حال تایپ…» رو زنده نگه می‌داره."""
     try:
         while True:
-            await bot.send_chat_action(chat_id, "typing")
+            await bot.send_chat_action(chat_id, action)
             await asyncio.sleep(4)
     except asyncio.CancelledError:
         pass
@@ -406,15 +560,17 @@ async def keep_typing(bot: Bot, chat_id: int):
 
 def credits_text(uid):
     if is_admin(uid):
-        return card("👑", "توکن‌های سازنده", "توکنت <b>بی‌نهایته</b> ♾\nهر چی می‌خوای بپرس.")
+        return card("👑", "توکن‌های سازنده", "توکنت <b>بی‌نهایته</b> ♾\nهر چی می‌خوای بپرس، عکس هم بی‌حساب.")
     daily, bonus = credits_info(uid)
+    left = max(IMAGE_WEEKLY_LIMIT - images_used_week(uid), 0)
     body = (
         f"{bar(daily, DAILY_CREDITS)}\n"
         f"امروز <b>{daily}</b> از {DAILY_CREDITS} توکن\n"
-        f"🎁 هدیه: <b>{bonus}</b>\n\n"
+        f"🎁 هدیه: <b>{bonus}</b>\n"
+        f"🎨 عکس این هفته: <b>{left}</b> از {IMAGE_WEEKLY_LIMIT} (هر عکس {IMAGE_TOKEN_COST} توکن)\n\n"
         "<blockquote>هر پیام هوش مصنوعی یک توکن می‌خوره. توکن روزانه هر شب ساعت ۰۰:۰۰ (تهران) شارژ می‌شه.</blockquote>"
     )
-    return card("🎟", "توکن‌های تو", body)
+    return card(user_theme(uid)["card"], "توکن‌های تو", body)
 
 
 # ---------- کمکی ----------
@@ -478,6 +634,13 @@ def model_chain():
     """لیست مدل‌ها به ترتیب اولویت (از تنظیم پنل یا از .env)."""
     raw = get_setting("model", AI_MODEL)
     return [m.strip() for m in raw.split(",") if m.strip()]
+
+
+# ---------- ساخت عکس ----------
+IMAGE_MODEL_XAI = os.getenv("IMAGE_MODEL_XAI", "grok-2-image")
+IMAGE_MODEL_CF = os.getenv("IMAGE_MODEL_CF", "@cf/black-forest-labs/flux-1-schnell")
+IMAGE_TOKEN_COST = int(os.getenv("IMAGE_TOKEN_COST", "5"))
+IMAGE_WEEKLY_LIMIT = int(os.getenv("IMAGE_WEEKLY_LIMIT", "2"))
 
 
 def providers():
@@ -1322,6 +1485,7 @@ def help_text():
         "• /task هدف ← کار چندمرحله‌ای\n\n"
         "⚙️ <b>دستورها</b>\n"
         "• /tokens ← توکن‌های امروز\n"
+        "• /image توضیح ← ساخت عکس (۵ توکن، ۲ بار در هفته)\n"
         "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -1378,7 +1542,9 @@ async def cmd_start(message: Message):
     if is_admin(message.from_user.id):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
-        welcome = USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting())
+        theme = rotate_theme(message.from_user.id)
+        welcome = USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting(),
+                                      icon=theme["welcome"], theme=theme["name"])
         banner = await user_banner(message.bot, message.from_user)
         if banner is None:
             await send_screen(message, welcome, user_home_kb())
@@ -1435,6 +1601,63 @@ PLANNER_PROMPT = (
     "فقط یه آرایه‌ی JSON برگردون، بدون هیچ متن اضافه، با این شکل: "
     '[{"title": "عنوان کوتاه", "instruction": "دستور کامل برای این مرحله"}]'
 )
+
+
+@router.message(Command("image"))
+async def cmd_image(message: Message, bot: Bot, command: CommandObject):
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+    upsert_user(user)
+    row = get_user(user.id)
+    if row["is_banned"] and not is_admin(user.id):
+        return
+    if not await is_channel_member(bot, user.id):
+        await message.reply(JOIN_TEXT, reply_markup=join_kb())
+        return
+
+    prompt = (command.args or "").strip()
+    if not prompt:
+        await message.answer(card("🎨", "ساخت عکس", image_info_body(user.id)))
+        return
+    if len(prompt) > 500:
+        await message.answer("توضیح عکس خیلی بلنده؛ تا ۵۰۰ کاراکتر بنویس.")
+        return
+
+    admin = is_admin(user.id)
+    spent = None
+    if not admin:
+        if images_used_week(user.id) >= IMAGE_WEEKLY_LIMIT:
+            await message.answer(
+                f"🎨 این هفته {IMAGE_WEEKLY_LIMIT} عکس ساختی. "
+                f"دوباره بعد از <b>{images_reset_text(user.id)}</b> می‌تونی."
+            )
+            return
+        spent = spend_credits(user.id, IMAGE_TOKEN_COST)
+        if spent is None:
+            await message.answer(f"🎟 ساخت عکس {IMAGE_TOKEN_COST} توکن می‌خواد و الان توکن کافی نداری.")
+            return
+
+    placeholder = await message.answer("🎨 <i>دارم عکسو می‌سازم… چند ثانیه صبر کن</i>")
+    typing_task = asyncio.create_task(keep_typing(bot, message.chat.id, "upload_photo"))
+    try:
+        data = await generate_image(prompt)
+    except Exception:
+        log.exception("image generation failed")
+        typing_task.cancel()
+        if spent is not None:
+            refund_credits(user.id, spent)
+        await safe_edit(placeholder, "⚠️ ساخت عکس نشد و توکنت برگشت. یه کم بعد دوباره امتحان کن.")
+        return
+    typing_task.cancel()
+    if not admin:
+        log_image(user.id)
+    await message.answer_photo(BufferedInputFile(data, filename="nobody.png"),
+                               caption=f"🎨 {esc(prompt)[:900]}")
+    try:
+        await placeholder.delete()
+    except Exception:
+        pass
 
 
 def parse_plan(text: str) -> list[dict]:
