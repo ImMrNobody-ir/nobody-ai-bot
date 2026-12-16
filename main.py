@@ -29,6 +29,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ErrorEvent,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -87,7 +88,8 @@ LOG_CHAT_ID = int(_log_raw) if _log_raw else ADMIN_ID
 
 HISTORY_LIMIT = 12   # تعداد پیام قبلی که به مدل داده می‌شود
 RATE_LIMIT = 8       # حداکثر پیام در دقیقه برای کاربر عادی
-DAILY_CREDITS = int(os.getenv("DAILY_CREDITS", "10"))  # توکن روزانه‌ی هر کاربر عادی؛ هر پیام AI = ۱ توکن
+DAILY_CREDITS = int(os.getenv("DAILY_CREDITS", "10"))  # توکن هر پنجره‌ی زمانی برای کاربر عادی؛ هر پیام AI = ۱ توکن
+CREDIT_WINDOW_HOURS = int(os.getenv("CREDIT_WINDOW_HOURS", "5"))  # هر چند ساعت توکن‌ها دوباره شارژ می‌شن
 # مدل بینایی (اختیاری): وقتی پیام عکس داشته باشه، اول این مدل امتحان می‌شه
 VISION_MODEL = os.getenv("VISION_MODEL", "").strip()
 # Cloudflare Workers AI (اختیاری): اگه CF_ACCOUNT_ID و CF_API_KEYS ست بشه، به عنوان پشتیبان استفاده می‌شه
@@ -153,7 +155,8 @@ USER_WELCOME = (
     "🧮 ماشین‌حساب فوری و <b>رایگان</b>\n"
     "⏰ یادداشت و یادآوری\n"
     "🎨 ساخت عکس با /image\n\n"
-    "🎟 امروز <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
+    "🎟 الان <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
+    "⏳ هر {hours} ساعت {total} توکن شارژ می‌شه.\n"
     "👥 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
@@ -449,14 +452,56 @@ def today_tehran():
     return datetime.now(TEHRAN).strftime("%Y-%m-%d")
 
 
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+_WINDOW_FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def _window_start(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, _WINDOW_FMT).replace(tzinfo=timezone.utc)
+    except ValueError:  # مقدار قدیمی (تاریخ روزانه) یا خراب: پنجره‌ی تازه شروع می‌شه
+        return None
+
+
 def ensure_credits(uid):
-    """اگه امروز (به وقت تهران) هنوز ریست نشده، توکن روزانه رو پر می‌کنه."""
+    """اگه پنجره‌ی فعلی تموم شده، توکن‌ها رو دوباره پر می‌کنه. پنجره از همین لحظه‌ی شارژ شروع می‌شه."""
     row = db_run("SELECT credits_day FROM users WHERE id=?", (uid,), "one")
-    if row and row["credits_day"] != today_tehran():
+    if row is None:
+        return
+    now = _utc_now()
+    start = _window_start(row["credits_day"])
+    if start is None or now >= start + timedelta(hours=CREDIT_WINDOW_HOURS):
         db_exec(
             "UPDATE users SET daily_left=?, credits_day=? WHERE id=?",
-            (DAILY_CREDITS, today_tehran(), uid),
+            (DAILY_CREDITS, now.strftime(_WINDOW_FMT), uid),
         )
+
+
+def credits_reset_at(uid):
+    """کی توکن‌ها دوباره شارژ می‌شن (به وقت تهران)."""
+    row = db_run("SELECT credits_day FROM users WHERE id=?", (uid,), "one")
+    start = _window_start(row["credits_day"]) if row else None
+    if start is None:
+        return None
+    return (start + timedelta(hours=CREDIT_WINDOW_HOURS)).astimezone(TEHRAN)
+
+
+def reset_in_text(uid) -> str:
+    """مثلاً «2 ساعت و 10 دقیقه دیگه» یا «تا شارژ بعدی» اگه زمانش معلوم نباشه."""
+    at = credits_reset_at(uid)
+    if at is None:
+        return "هر لحظه"
+    left = at - _utc_now().astimezone(TEHRAN)
+    mins = max(int(left.total_seconds() // 60), 0)
+    h, m = divmod(mins, 60)
+    if h == 0:
+        return f"{m} دقیقه دیگه"
+    return f"{h} ساعت و {m} دقیقه دیگه"
 
 
 def credits_info(uid):
@@ -682,10 +727,11 @@ def credits_text(uid):
     left = max(IMAGE_WEEKLY_LIMIT - images_used_week(uid), 0)
     body = (
         f"{bar(daily, DAILY_CREDITS)}\n"
-        f"امروز <b>{daily}</b> از {DAILY_CREDITS} توکن\n"
+        f"این دوره <b>{daily}</b> از {DAILY_CREDITS} توکن\n"
         f"🎁 هدیه: <b>{bonus}</b>\n"
         f"🎨 عکس این هفته: <b>{left}</b> از {IMAGE_WEEKLY_LIMIT} (هر عکس {IMAGE_TOKEN_COST} توکن)\n\n"
-        "<blockquote>هر پیام هوش مصنوعی یک توکن می‌خوره. توکن روزانه هر شب ساعت ۰۰:۰۰ (تهران) شارژ می‌شه.</blockquote>"
+        f"⏳ شارژ بعدی: {reset_in_text(uid)}\n\n"
+        f"<blockquote>هر پیام هوش مصنوعی یک توکن می‌خوره. هر {CREDIT_WINDOW_HOURS} ساعت {DAILY_CREDITS} توکن شارژ می‌شه.</blockquote>"
     )
     return card(user_theme(uid)["card"], "توکن‌های تو", body)
 
@@ -1266,7 +1312,7 @@ async def user_banner(bot: Bot, user):
         draw = ImageDraw.Draw(canvas)
         draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
         draw.text((110, 285), _t(f"سلام {name}", f"Hi {name}"), font=_font(66), fill=(196, 181, 253, 255))
-        draw.text((110, 380), _t(f"امروز {daily} از {DAILY_CREDITS} توکن",
+        draw.text((110, 380), _t(f"{daily} از {DAILY_CREDITS} توکن",
                                  f"{daily} of {DAILY_CREDITS} tokens today"), font=_font(40),
                   fill=(255, 255, 255, 235))
         draw.text((110, 460), _t("هوش مصنوعی، ابزار و کارهای خودکار",
@@ -1382,7 +1428,7 @@ async def tokens_card_file(bot: Bot, user):
         name = (user.first_name or "دوست")[:18]
         d.text((TEXT_X, 130), "nobody", font=_font(96), fill=(255, 255, 255, 255))
         d.text((TEXT_X, 250), _t(f"سلام {name}", f"Hi {name}"), font=_font(56), fill=(196, 181, 253, 255))
-        d.text((TEXT_X, 330), _t(f"امروز {daily} از {DAILY_CREDITS} توکن",
+        d.text((TEXT_X, 330), _t(f"{daily} از {DAILY_CREDITS} توکن",
                                  f"{daily} of {DAILY_CREDITS} tokens today"),
                font=_font(40), fill=(255, 255, 255, 235))
         return _card_bytes(img, "tokens.png")
@@ -1611,7 +1657,7 @@ def help_text():
         f"• @{BOT_USERNAME} سؤالت ← حالت اینلاین\n"
         "• /task هدف ← کار چندمرحله‌ای\n\n"
         "⚙️ <b>دستورها</b>\n"
-        "• /tokens ← توکن‌های امروز\n"
+        "• /tokens ← توکن‌های الانت\n"
         "• 🎙 پیام صوتی بفرست، جوابش رو می‌دم\n"
         "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
@@ -1659,7 +1705,7 @@ async def show_user(cb: CallbackQuery, uid: int):
         f"💬 تعداد پیام: {u['msg_count']}\n"
         f"📅 عضویت: {u['joined_at']}\n"
         f"👁 آخرین فعالیت: {u['last_seen']}\n"
-        f"🎟 توکن امروز: {daily} | هدیه: {bonus}\n"
+        f"🎟 توکن این دوره: {daily} | هدیه: {bonus}\n"
         f"وضعیت: {status}"
     )
     await edit_screen(cb, text, user_kb(uid, bool(u["is_banned"])), photo=photo)
@@ -1674,7 +1720,8 @@ async def cmd_start(message: Message):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
         theme = rotate_theme(message.from_user.id)
-        welcome = USER_WELCOME.format(name=name, daily=DAILY_CREDITS, greet=greeting(),
+        welcome = USER_WELCOME.format(name=name, daily=credits_info(message.from_user.id)[0],
+                                      hours=CREDIT_WINDOW_HOURS, total=DAILY_CREDITS, greet=greeting(),
                                       icon=theme["welcome"], theme=theme["name"])
         banner = await user_banner(message.bot, message.from_user)
         if banner is None:
@@ -2250,7 +2297,7 @@ async def run_once(message: Message, bot: Bot, msgs: list, header: str = "") -> 
     if not admin:
         kind = spend_credit(user.id)
         if kind is None:
-            await message.reply(f"🎟 توکنت تموم شده. فردا ساعت ۰۰:۰۰ دوباره {DAILY_CREDITS} توکن می‌گیری.")
+            await message.reply(f"🎟 توکنت تموم شده. {reset_in_text(user.id)} دوباره {DAILY_CREDITS} توکن می‌گیری.")
             return None
     placeholder = await message.reply("✨ <i>دارم فکر می‌کنم…</i>")
     ui = ReplyUI(placeholder)
@@ -2562,7 +2609,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         kind = spend_credit(user.id)
         if kind is None:
             await message.reply(
-                f"🪫 توکن امروزت تموم شد. فردا ساعت ۰۰:۰۰ (تهران) دوباره {DAILY_CREDITS} توکن می‌گیری.\n"
+                f"🪫 توکنت تموم شد. {reset_in_text(user.id)} دوباره {DAILY_CREDITS} توکن می‌گیری.\n"
                 "با /tokens می‌تونی وضعیتت رو ببینی."
             )
             return
@@ -2689,8 +2736,8 @@ async def inline_answer(q: InlineQuery, bot: Bot):
     if not is_admin(user.id):
         kind = spend_credit(user.id)
         if kind is None:
-            await q.answer([_article("🪫 توکن امروزت تموم شده", f"فردا {DAILY_CREDITS} توکن می‌گیری",
-                                     "توکن امروزم تموم شده. فردا دوباره امتحان کن.")],
+            await q.answer([_article("🪫 توکنت تموم شده", f"{reset_in_text(user.id)} دوباره {DAILY_CREDITS} توکن می‌گیری",
+                                     "توکنم تموم شده. یه کم بعد دوباره امتحان کن.")],
                            cache_time=5, is_personal=True)
             return
 
@@ -2717,6 +2764,22 @@ async def inline_answer(q: InlineQuery, bot: Bot):
 
 
 # ---------- اجرا ----------
+async def on_error(event: ErrorEvent):
+    """هر خطای پیش‌بینی‌نشده: توی لاگ کامل می‌ره، و به سازنده و کاربر هم خبر می‌ده."""
+    exc = event.exception
+    log.exception("unhandled error", exc_info=exc)
+    try:
+        admin_log(f"⚠️ خطا: {type(exc).__name__}: {str(exc)[:300]}")
+    except Exception:
+        pass
+    try:
+        msg = event.update.message
+        if msg is not None:
+            await msg.reply("⚠️ یه خطای داخلی پیش اومد. سازنده خبردار شد؛ دوباره امتحان کن.")
+    except Exception:
+        pass
+
+
 async def main():
     global BOT, BOT_USERNAME
     init_db()
@@ -2731,6 +2794,7 @@ async def main():
         admin_log(f"⚠️ فایل بنر پیدا نشد (BANNER={BANNER}). کنار main.py باید banner.png باشه.")
 
     dp = Dispatcher(storage=MemoryStorage())
+    dp.errors.register(on_error)
     dp.message.outer_middleware(PowerMiddleware())
     dp.callback_query.outer_middleware(PowerMiddleware())
     dp.inline_query.outer_middleware(PowerMiddleware())
