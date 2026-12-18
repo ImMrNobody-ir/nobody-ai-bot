@@ -1,3 +1,4 @@
+from functools import lru_cache
 import asyncio
 import base64
 import contextvars
@@ -1340,6 +1341,7 @@ def _t(fa_text: str, en_text: str) -> str:
     return fa(fa_text) if HAS_FA_FONT else en_text
 
 
+@lru_cache(maxsize=64)
 def _font(size: int):
     try:
         return ImageFont.truetype(BANNER_FONT, size)
@@ -1458,6 +1460,7 @@ NASTALIQ_FONT = _asset_path("NASTALIQ_FONT", "fonts/NotoNastaliqUrdu-Regular.ttf
 NASTALIQ_OK = NASTALIQ_FONT.is_file() and features.check("raqm")
 
 
+@lru_cache(maxsize=64)
 def _nastaliq(size: int):
     return ImageFont.truetype(str(NASTALIQ_FONT), size, layout_engine=ImageFont.Layout.RAQM)
 
@@ -1540,10 +1543,16 @@ def _draw_ring(img, frac):
     img.paste(grad, (RING_CX - c, RING_CY - c), mask)
 
 
+@lru_cache(maxsize=8)
+def _bg_image(path_str: str):
+    """پس‌زمینه‌ی کارت‌ها یک بار خونده می‌شه؛ هر کارت روی کپی‌اش نقاشی می‌شه."""
+    return Image.open(path_str).convert("RGBA")
+
+
 def _card_bytes(img, name):
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "PNG")
-    return BufferedInputFile(buf.getvalue(), filename=name)
+    img.convert("RGB").save(buf, "JPEG", quality=92)
+    return BufferedInputFile(buf.getvalue(), filename=name.rsplit(".", 1)[0] + ".jpg")
 
 
 async def tokens_card_file(bot: Bot, user):
@@ -1551,24 +1560,28 @@ async def tokens_card_file(bot: Bot, user):
     if not TOKENS_BG.is_file():
         return None
     try:
-        img = Image.open(TOKENS_BG).convert("RGBA")
         daily, _bonus = credits_info(user.id)
-        _erase_bar(img)
-        _draw_bar(img, daily, window_total(user.id))
-        _draw_ring(img, daily / max(window_total(user.id), 1))
-        avatar = await _avatar(bot, user, 2 * AVATAR_R)
-        img.alpha_composite(avatar, (RING_CX - AVATAR_R, RING_CY - AVATAR_R))
-        d = ImageDraw.Draw(img)
+        total = window_total(user.id)
+        avatar = await _avatar(bot, user, 2 * AVATAR_R)  # دانلود عکس پروفایل: async
         name = (user.first_name or "دوست")[:18]
-        d.text((TEXT_X, 130), "nobody", font=_font(96), fill=(255, 255, 255, 255))
-        _draw_heading(d, (TEXT_X, 250), f"سلام {name}", f"Hi {name}", 56, (196, 181, 253, 255))
-        d.text((TEXT_X, 330), _t(f"{daily} از {window_total(user.id)} توکن",
-                                 f"{daily} of {window_total(user.id)} tokens today"),
-               font=_font(40), fill=(255, 255, 255, 235))
-        return _card_bytes(img, "tokens.png")
+        return await asyncio.to_thread(_render_tokens, daily, total, name, avatar)  # رندر: توی thread
     except Exception:
         log.exception("tokens card failed")
         return None
+
+
+def _render_tokens(daily, total, name, avatar):
+    img = _bg_image(str(TOKENS_BG)).copy()
+    _erase_bar(img)
+    _draw_bar(img, daily, total)
+    _draw_ring(img, daily / max(total, 1))
+    img.alpha_composite(avatar, (RING_CX - AVATAR_R, RING_CY - AVATAR_R))
+    d = ImageDraw.Draw(img)
+    d.text((TEXT_X, 130), "nobody", font=_font(96), fill=(255, 255, 255, 255))
+    _draw_heading(d, (TEXT_X, 250), f"سلام {name}", f"Hi {name}", 56, (196, 181, 253, 255))
+    d.text((TEXT_X, 330), _t(f"{daily} از {total} توکن", f"{daily} of {total} tokens today"),
+           font=_font(40), fill=(255, 255, 255, 235))
+    return _card_bytes(img, "tokens.jpg")
 
 
 def help_card_file():
@@ -1576,7 +1589,7 @@ def help_card_file():
     if not HELP_BG.is_file():
         return None
     try:
-        img = Image.open(HELP_BG).convert("RGBA")
+        img = _bg_image(str(HELP_BG)).copy()
         d = ImageDraw.Draw(img)
         _draw_heading(d, (130, 135), "راهنما", "Help", 64, (255, 255, 255, 255))
         for i, (fa_txt, en_txt) in enumerate(HELP_ITEMS):
@@ -1655,7 +1668,7 @@ def weather_card_file(data):
     if not WEATHER_BG.is_file():
         return None
     try:
-        img = Image.open(WEATHER_BG).convert("RGBA")
+        img = _bg_image(str(WEATHER_BG)).copy()
         if img.size != (1280, 640):  # مختصات کارت برای ۱۲۸۰×۶۴۰ تنظیم شده؛ هر اندازه‌ی دیگه رو همین‌جا جابه‌جا می‌کنیم
             img = img.resize((1280, 640), Image.LANCZOS)
         d = ImageDraw.Draw(img)
@@ -1693,7 +1706,13 @@ async def send_weather_card(message: Message, data):
 
 async def send_credits(target: Message, user):
     text = credits_text(user.id)
-    card = None if is_admin(user.id) else await tokens_card_file(target.bot, user)
+    card = None
+    if not is_admin(user.id):
+        typing = asyncio.create_task(keep_typing(target.bot, target.chat.id, "upload_photo"))
+        try:
+            card = await tokens_card_file(target.bot, user)
+        finally:
+            typing.cancel()
     if card is not None:
         await target.answer_photo(card, caption=text)
     else:
@@ -1701,7 +1720,7 @@ async def send_credits(target: Message, user):
 
 
 async def send_help(target: Message):
-    card = help_card_file()
+    card = await asyncio.to_thread(help_card_file)
     if card is not None:
         await target.answer_photo(card, caption=help_text())
     else:
@@ -2786,7 +2805,7 @@ def subscription_card_file(data):
     if not SUB_BG.is_file():
         return None
     try:
-        img = Image.open(SUB_BG).convert("RGBA")
+        img = _bg_image(str(SUB_BG)).copy()
         if img.size != (1280, 640):
             img = img.resize((1280, 640), Image.LANCZOS)
         d = ImageDraw.Draw(img)
@@ -3286,6 +3305,8 @@ async def on_error(event: ErrorEvent):
 
 
 async def main():
+    log.info("fonts: vazirmatn=%s nastaliq=%s raqm=%s",
+             Path(BANNER_FONT).is_file(), NASTALIQ_FONT.is_file(), features.check("raqm"))
     global BOT, BOT_USERNAME
     init_db()
     BOT = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
