@@ -45,6 +45,7 @@ from dotenv import load_dotenv
 from tools import (
     TEHRAN,
     TOOL_LABELS,
+    tool_status_text,
     cancel_pending,
     confirm_pending,
     db_exec,
@@ -1149,8 +1150,7 @@ async def run_agent(msgs, ctx, ui):
                 result = f"خطا در اجرای ابزار: {e}"
             return {"role": "tool", "tool_call_id": call["id"], "content": str(result)[:6000]}
 
-        labels = "، ".join(TOOL_LABELS.get(c["function"]["name"], c["function"]["name"]) for c in calls)
-        await ui.status(f"🔧 {labels}…")
+        await ui.status(tool_status_text([c["function"]["name"] for c in calls]))
         # ابزارهای مستقل همزمان اجرا می‌شن تا زمان کمتر بشه (ترتیب نتایج حفظ می‌شه)
         msgs.extend(await asyncio.gather(*(_run_one(c) for c in calls)))
 
@@ -1450,6 +1450,7 @@ def _asset_path(env_name: str, default_rel: str) -> Path:
 
 TOKENS_BG = _asset_path("TOKENS_CARD_BG", "assets/card_tokens.png")
 HELP_BG = _asset_path("HELP_CARD_BG", "assets/card_help.png")
+WEATHER_BG = _asset_path("WEATHER_CARD_BG", "assets/card_weather.png")
 
 # مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
 BAR_X0, BAR_PITCH, BAR_W, BAR_Y0, BAR_Y1 = 170, 51.3, 41, 411, 493
@@ -1566,6 +1567,106 @@ def help_card_file():
     except Exception:
         log.exception("help card failed")
         return None
+
+
+# ---------- کارت آب‌وهوا ----------
+FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def _num(value) -> str:
+    s = str(value)
+    return s.translate(FA_DIGITS) if HAS_FA_FONT else s
+
+
+def _draw_weather_icon(img, kind: str, cx: int, cy: int, r: int):
+    import math
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    sun_c = (253, 224, 71, 255)
+    cloud_c = (238, 234, 255, 245)
+    rain_c = (147, 197, 253, 255)
+
+    def sun(x, y, s):
+        R = 0.3 * s
+        d.ellipse((x - R, y - R, x + R, y + R), fill=sun_c)
+        w = max(4, int(0.06 * s))
+        for k in range(8):
+            a = k * math.pi / 4
+            d.line((x + math.cos(a) * 0.42 * s, y + math.sin(a) * 0.42 * s,
+                    x + math.cos(a) * 0.56 * s, y + math.sin(a) * 0.56 * s), fill=sun_c, width=w)
+
+    def cloud(x, y, s):
+        for dx, dy, rr in ((-0.36, -0.02, 0.26), (0.0, -0.2, 0.36), (0.36, 0.0, 0.25)):
+            X, Y, R = x + dx * s, y + dy * s, rr * s
+            d.ellipse((X - R, Y - R, X + R, Y + R), fill=cloud_c)
+        d.rounded_rectangle((x - 0.62 * s, y - 0.02 * s, x + 0.62 * s, y + 0.27 * s),
+                            radius=0.13 * s, fill=cloud_c)
+
+    if kind == "clear":
+        sun(cx, cy, r)
+    elif kind == "partly":
+        sun(cx - 0.3 * r, cy - 0.28 * r, r * 0.75)
+        cloud(cx + 0.18 * r, cy + 0.18 * r, r * 0.8)
+    elif kind == "cloudy":
+        cloud(cx, cy, r)
+    elif kind == "fog":
+        for i in range(3):
+            y = cy - 0.35 * r + i * 0.35 * r
+            d.line((cx - 0.75 * r, y, cx + 0.75 * r, y), fill=cloud_c, width=max(6, int(0.1 * r)))
+    elif kind == "rain":
+        cloud(cx, cy - 0.2 * r, r * 0.9)
+        for dx in (-0.4, 0.0, 0.4):
+            d.line((cx + dx * r, cy + 0.5 * r, cx + (dx - 0.1) * r, cy + 0.85 * r),
+                   fill=rain_c, width=max(5, int(0.07 * r)))
+    elif kind == "snow":
+        cloud(cx, cy - 0.2 * r, r * 0.9)
+        for dx in (-0.4, 0.0, 0.4):
+            R = 0.07 * r
+            d.ellipse((cx + dx * r - R, cy + 0.7 * r - R, cx + dx * r + R, cy + 0.7 * r + R), fill=cloud_c)
+    elif kind == "storm":
+        cloud(cx, cy - 0.2 * r, r * 0.9)
+        pts = [(0.05, 0.2), (-0.25, 0.6), (0.0, 0.6), (-0.1, 0.95), (0.3, 0.5), (0.02, 0.5)]
+        d.polygon([(cx + x * r, cy + y * r) for x, y in pts], fill=sun_c)
+    img.alpha_composite(layer)
+
+
+def weather_card_file(data):
+    """کارت آب‌وهوا: پس‌زمینه‌ی ثابت و متن و آیکون از داده‌ی واقعی. اگه نشد None."""
+    if not WEATHER_BG.is_file():
+        return None
+    try:
+        img = Image.open(WEATHER_BG).convert("RGBA")
+        d = ImageDraw.Draw(img)
+        white = (255, 255, 255, 255)
+        lav = (196, 181, 253, 255)
+        soft = (230, 225, 245, 255)
+        temp = round(float(data["temp"]))
+        feels = round(float(data["feels"]))
+        wind = round(float(data["wind"]))
+        d.text((80, 50), "nobody", font=_font(44), fill=white)
+        where = str(data["where"])[:26]
+        d.text((80, 116), _t(where, where), font=_font(46), fill=lav)
+        d.text((76, 160), f"{_num(temp)}°", font=_font(150), fill=white)
+        d.text((80, 332), _t(data["cond_fa"], data["cond_en"]), font=_font(40), fill=soft)
+        line = _t(f"حس {_num(feels)}° · رطوبت {_num(data['humidity'])}٪ · باد {_num(wind)} km/h",
+                  f"Feels {_num(feels)}° · Humidity {_num(data['humidity'])}% · Wind {_num(wind)} km/h")
+        d.text((80, 392), line, font=_font(28), fill=soft)
+        _draw_weather_icon(img, data["kind"], 1050, 231, 105)
+        for (x0, _x1), day in zip(((38, 422), (450, 830), (858, 1241)), data["days"][:3]):
+            d.text((x0 + 28, 455), _t(day["label_fa"], day["label_en"]), font=_font(30), fill=lav)
+            d.text((x0 + 28, 490), f"{_num(round(day['lo']))}° / {_num(round(day['hi']))}°",
+                   font=_font(40), fill=white)
+            d.text((x0 + 28, 534), _t(day["cond_fa"], day["cond_en"]), font=_font(24), fill=soft)
+        return _card_bytes(img, "weather.png")
+    except Exception:
+        log.exception("weather card failed")
+        return None
+
+
+async def send_weather_card(message: Message, data):
+    card = await asyncio.to_thread(weather_card_file, data)
+    if card is not None:
+        await message.answer_photo(card)
 
 
 async def send_credits(target: Message, user):
@@ -2973,6 +3074,8 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         if used:
             shown_answer = f"{answer}\n\n🤖 {used}"
     await ui.finish(shown_answer, feedback_kb(fid))
+    if ctx.get("weather"):
+        await send_weather_card(message, ctx["weather"])
 
 
 class NullUI:
