@@ -309,36 +309,38 @@ async def search_web(query: str) -> str:
 
 
 # ---------- آب‌وهوا، تاریخ شمسی، ویکی‌پدیا (بدون کلید) ----------
-WEATHER_CODES = {
-    0: "☀️ آفتابی", 1: "🌤 تقریباً آفتابی", 2: "⛅ نیمه‌ابری", 3: "☁️ ابری",
-    45: "🌫 مه", 48: "🌫 مه یخ‌زده",
-    51: "🌦 نم‌نم باران خفیف", 53: "🌦 نم‌نم باران", 55: "🌦 نم‌نم باران شدید",
-    61: "🌧 باران خفیف", 63: "🌧 باران", 65: "🌧 باران شدید",
-    71: "🌨 برف خفیف", 73: "🌨 برف", 75: "🌨 برف شدید",
-    80: "🌦 رگبار خفیف", 81: "🌧 رگبار", 82: "🌧 رگبار شدید",
-    95: "⛈ طوفان رعدی", 96: "⛈ طوفان رعدی با تگرگ", 99: "⛈ طوفان رعدی شدید",
-}
+WEATHER_EMOJI = {"clear": "☀️", "partly": "⛅", "cloudy": "☁️", "fog": "🌫", "rain": "🌧", "snow": "🌨", "storm": "⛈"}
 
 
 def weather_group(code) -> tuple[str, str, str]:
-    """(توضیح فارسی، توضیح انگلیسی، نوع آیکون) برای کد هواشناسی."""
-    table = {
-        0: ("آفتابی", "Clear", "clear"),
-        1: ("تقریباً آفتابی", "Mostly clear", "partly"),
-        2: ("نیمه‌ابری", "Partly cloudy", "partly"),
-        3: ("ابری", "Cloudy", "cloudy"),
-        45: ("مه", "Fog", "fog"), 48: ("مه یخ‌زده", "Freezing fog", "fog"),
-        51: ("نم‌نم باران", "Drizzle", "rain"), 53: ("نم‌نم باران", "Drizzle", "rain"),
-        55: ("نم‌نم باران", "Drizzle", "rain"),
-        61: ("باران", "Rain", "rain"), 63: ("باران", "Rain", "rain"),
-        65: ("باران شدید", "Heavy rain", "rain"),
-        71: ("برف", "Snow", "snow"), 73: ("برف", "Snow", "snow"), 75: ("برف شدید", "Heavy snow", "snow"),
-        80: ("رگبار", "Showers", "rain"), 81: ("رگبار", "Showers", "rain"),
-        82: ("رگبار شدید", "Heavy showers", "rain"),
-        95: ("طوفان رعدی", "Thunderstorm", "storm"), 96: ("طوفان با تگرگ", "Hail storm", "storm"),
-        99: ("طوفان شدید", "Severe storm", "storm"),
-    }
-    return table.get(code, ("نامشخص", "Unknown", "cloudy"))
+    """(توضیح فارسی، توضیح انگلیسی، نوع آیکون) برای کد هواشناسی. کدهای ناشناخته بر اساس بازه دسته می‌شن."""
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return ("نامشخص", "Unknown", "cloudy")
+    if c == 0:
+        return ("آفتابی", "Clear", "clear")
+    if c == 1:
+        return ("تقریباً آفتابی", "Mostly clear", "partly")
+    if c == 2:
+        return ("نیمه‌ابری", "Partly cloudy", "partly")
+    if c == 3:
+        return ("ابری", "Cloudy", "cloudy")
+    if 45 <= c <= 48:
+        return ("مه", "Fog", "fog")
+    if 51 <= c <= 57:
+        return ("نم‌نم باران", "Drizzle", "rain")
+    if 61 <= c <= 67:
+        return ("باران", "Rain", "rain")
+    if 71 <= c <= 77:
+        return ("برف", "Snow", "snow")
+    if 80 <= c <= 82:
+        return ("رگبار", "Showers", "rain")
+    if 85 <= c <= 86:
+        return ("بارش برف", "Snow showers", "snow")
+    if c >= 95:
+        return ("طوفان رعدی", "Thunderstorm", "storm")
+    return ("نامشخص", "Unknown", "cloudy")
 
 
 async def get_weather_data(city: str) -> dict | None:
@@ -386,12 +388,13 @@ def format_weather(data: dict) -> str:
     """متن خلاصه برای مدل و نمایش توی چت."""
     lines = [
         f"📍 {data['where']}",
-        f"🌡 الان {data['temp']}°C (حس می‌شه {data['feels']}°C) · {WEATHER_CODES.get(data['code'], '❔ نامشخص')}",
-        f"💧 رطوبت {data['humidity']}٪  ·  💨 باد {data['wind']} km/h",
+        f"🌡 الان {data['temp']}°C (حس می‌شه {data['feels']}°C) · "
+        f"{WEATHER_EMOJI.get(data['kind'], '❔')} {data['cond_fa']}",
+        f"💧 رطوبت {data['humidity']}٪  ·  💨 باد {data['wind']} کیلومتر در ساعت",
     ]
     for day in data["days"]:
         lines.append(f"📅 {day['label_fa']}: {day['lo']}° تا {day['hi']}°  ·  "
-                     f"{WEATHER_CODES.get(day['code'], '❔ نامشخص')}")
+                     f"{WEATHER_EMOJI.get(day['kind'], '❔')} {day['cond_fa']}")
     return "\n".join(lines)
 
 JALALI_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
