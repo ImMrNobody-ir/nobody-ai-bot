@@ -310,22 +310,46 @@ async def search_web(query: str) -> str:
 
 # ---------- آب‌وهوا، تاریخ شمسی، ویکی‌پدیا (بدون کلید) ----------
 WEATHER_CODES = {
-    0: "آفتابی", 1: "تقریباً آفتابی", 2: "نیمه‌ابری", 3: "ابری", 45: "مه", 48: "مه یخ‌زده",
-    51: "نم‌نم باران خفیف", 53: "نم‌نم باران", 55: "نم‌نم باران شدید",
-    61: "باران خفیف", 63: "باران", 65: "باران شدید", 71: "برف خفیف", 73: "برف", 75: "برف شدید",
-    80: "رگبار خفیف", 81: "رگبار", 82: "رگبار شدید", 95: "طوفان رعدی",
-    96: "طوفان رعدی با تگرگ", 99: "طوفان رعدی شدید",
+    0: "☀️ آفتابی", 1: "🌤 تقریباً آفتابی", 2: "⛅ نیمه‌ابری", 3: "☁️ ابری",
+    45: "🌫 مه", 48: "🌫 مه یخ‌زده",
+    51: "🌦 نم‌نم باران خفیف", 53: "🌦 نم‌نم باران", 55: "🌦 نم‌نم باران شدید",
+    61: "🌧 باران خفیف", 63: "🌧 باران", 65: "🌧 باران شدید",
+    71: "🌨 برف خفیف", 73: "🌨 برف", 75: "🌨 برف شدید",
+    80: "🌦 رگبار خفیف", 81: "🌧 رگبار", 82: "🌧 رگبار شدید",
+    95: "⛈ طوفان رعدی", 96: "⛈ طوفان رعدی با تگرگ", 99: "⛈ طوفان رعدی شدید",
 }
 
 
-async def get_weather(city: str) -> str:
+def weather_group(code) -> tuple[str, str, str]:
+    """(توضیح فارسی، توضیح انگلیسی، نوع آیکون) برای کد هواشناسی."""
+    table = {
+        0: ("آفتابی", "Clear", "clear"),
+        1: ("تقریباً آفتابی", "Mostly clear", "partly"),
+        2: ("نیمه‌ابری", "Partly cloudy", "partly"),
+        3: ("ابری", "Cloudy", "cloudy"),
+        45: ("مه", "Fog", "fog"), 48: ("مه یخ‌زده", "Freezing fog", "fog"),
+        51: ("نم‌نم باران", "Drizzle", "rain"), 53: ("نم‌نم باران", "Drizzle", "rain"),
+        55: ("نم‌نم باران", "Drizzle", "rain"),
+        61: ("باران", "Rain", "rain"), 63: ("باران", "Rain", "rain"),
+        65: ("باران شدید", "Heavy rain", "rain"),
+        71: ("برف", "Snow", "snow"), 73: ("برف", "Snow", "snow"), 75: ("برف شدید", "Heavy snow", "snow"),
+        80: ("رگبار", "Showers", "rain"), 81: ("رگبار", "Showers", "rain"),
+        82: ("رگبار شدید", "Heavy showers", "rain"),
+        95: ("طوفان رعدی", "Thunderstorm", "storm"), 96: ("طوفان با تگرگ", "Hail storm", "storm"),
+        99: ("طوفان شدید", "Severe storm", "storm"),
+    }
+    return table.get(code, ("نامشخص", "Unknown", "cloudy"))
+
+
+async def get_weather_data(city: str) -> dict | None:
+    """داده‌ی ساختاریافته‌ی آب‌وهوا. اگه شهر پیدا نشه None."""
     async with httpx.AsyncClient(timeout=15) as http:
         g = await http.get("https://geocoding-api.open-meteo.com/v1/search",
                            params={"name": city, "count": 1, "language": "fa", "format": "json"})
         g.raise_for_status()
         results = g.json().get("results") or []
         if not results:
-            return f"شهر «{city}» پیدا نشد. اسمش رو دقیق‌تر بنویس."
+            return None
         place = results[0]
         f = await http.get("https://api.open-meteo.com/v1/forecast", params={
             "latitude": place["latitude"], "longitude": place["longitude"],
@@ -337,21 +361,38 @@ async def get_weather(city: str) -> str:
     data = f.json()
     cur = data.get("current") or {}
     daily = data.get("daily") or {}
-    where = place.get("name", city) + (f"، {place['country']}" if place.get("country") else "")
-    lines = [
-        f"📍 {where}",
-        f"الان: {cur.get('temperature_2m')}°C، حس می‌شه {cur.get('apparent_temperature')}°C، "
-        f"{WEATHER_CODES.get(cur.get('weather_code'), 'نامشخص')}، رطوبت {cur.get('relative_humidity_2m')}٪، "
-        f"باد {cur.get('wind_speed_10m')} km/h",
-    ]
-    labels = ["امروز", "فردا"]
+    cond_fa, cond_en, kind = weather_group(cur.get("weather_code"))
+    days = []
     rows = zip(daily.get("time", []), daily.get("temperature_2m_max", []),
                daily.get("temperature_2m_min", []), daily.get("weather_code", []))
     for i, (day, hi, lo, code) in enumerate(rows):
-        label = labels[i] if i < len(labels) else day
-        lines.append(f"{label}: از {lo}°C تا {hi}°C، {WEATHER_CODES.get(code, 'نامشخص')}")
-    return "\n".join(lines)
+        dt = datetime.strptime(day, "%Y-%m-%d").date()
+        dfa, den, dkind = weather_group(code)
+        days.append({
+            "label_fa": ["امروز", "فردا"][i] if i < 2 else JALALI_WEEKDAYS[dt.weekday()],
+            "label_en": ["Today", "Tomorrow"][i] if i < 2 else dt.strftime("%a"),
+            "lo": lo, "hi": hi, "code": code, "cond_fa": dfa, "cond_en": den, "kind": dkind,
+        })
+    where = place.get("name", city) + (f"، {place['country']}" if place.get("country") else "")
+    return {
+        "where": where, "temp": cur.get("temperature_2m"), "feels": cur.get("apparent_temperature"),
+        "humidity": cur.get("relative_humidity_2m"), "wind": cur.get("wind_speed_10m"),
+        "code": cur.get("weather_code"), "cond_fa": cond_fa, "cond_en": cond_en, "kind": kind,
+        "days": days,
+    }
 
+
+def format_weather(data: dict) -> str:
+    """متن خلاصه برای مدل و نمایش توی چت."""
+    lines = [
+        f"📍 {data['where']}",
+        f"🌡 الان {data['temp']}°C (حس می‌شه {data['feels']}°C) · {WEATHER_CODES.get(data['code'], '❔ نامشخص')}",
+        f"💧 رطوبت {data['humidity']}٪  ·  💨 باد {data['wind']} km/h",
+    ]
+    for day in data["days"]:
+        lines.append(f"📅 {day['label_fa']}: {day['lo']}° تا {day['hi']}°  ·  "
+                     f"{WEATHER_CODES.get(day['code'], '❔ نامشخص')}")
+    return "\n".join(lines)
 
 JALALI_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
                  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
@@ -404,7 +445,7 @@ async def wiki_search(query: str, lang: str = "fa") -> str:
         e.raise_for_status()
     page = next(iter(e.json().get("query", {}).get("pages", {}).values()), {})
     extract = (page.get("extract") or "").strip()[:1200]
-    return f"{title}\n{extract}\n{page.get('fullurl', '')}".strip()
+    return f"📖 {title}\n{extract}\n🔗 {page.get('fullurl', '')}".strip()
 
 
 async def _weather(args, ctx):
@@ -412,10 +453,14 @@ async def _weather(args, ctx):
     if not city:
         return "اسم شهر خالیه."
     try:
-        return await get_weather(city)
+        data = await get_weather_data(city)
     except Exception:
         log.exception("weather failed")
         return "آب‌وهوا الان در دسترس نیست. یه کم بعد دوباره امتحان کن."
+    if data is None:
+        return f"شهر «{city}» پیدا نشد. اسمش رو دقیق‌تر بنویس."
+    ctx["weather"] = data  # کارت تصویری بعد از جواب، توسط چت فرستاده می‌شه
+    return format_weather(data)
 
 
 async def _date(args, ctx):
@@ -436,6 +481,21 @@ async def _wiki(args, ctx):
     except Exception:
         log.exception("wiki search failed")
         return "ویکی‌پدیا الان جواب نداد."
+
+
+# ---------- نمایش وضعیت ابزارها توی چت ----------
+TOOL_ICONS = {
+    "get_time": "🕒", "calculate": "🧮", "search_web": "🔍", "read_url": "🔗",
+    "save_note": "📝", "list_notes": "📝", "delete_note": "🗑", "set_reminder": "⏰",
+    "list_reminders": "⏰", "get_weather": "🌦", "get_date": "📅", "wiki_search": "📖",
+    "create_text_file": "📄",
+}
+
+
+def tool_status_text(names) -> str:
+    """مثلاً «🌦 آب‌وهوا  ·  📖 ویکی‌پدیا…» با حالت کج، که وسط جواب خوب دیده بشه."""
+    parts = [f"{TOOL_ICONS.get(n, '🔧')} {TOOL_LABELS.get(n, n)}" for n in names]
+    return "<i>" + "  ·  ".join(parts) + "…</i>"
 
 
 # ---------- هندلرهای ابزارهای عمومی ----------
