@@ -308,6 +308,136 @@ async def search_web(query: str) -> str:
     return "\n".join(lines) or "نتیجه‌ای پیدا نشد."
 
 
+# ---------- آب‌وهوا، تاریخ شمسی، ویکی‌پدیا (بدون کلید) ----------
+WEATHER_CODES = {
+    0: "آفتابی", 1: "تقریباً آفتابی", 2: "نیمه‌ابری", 3: "ابری", 45: "مه", 48: "مه یخ‌زده",
+    51: "نم‌نم باران خفیف", 53: "نم‌نم باران", 55: "نم‌نم باران شدید",
+    61: "باران خفیف", 63: "باران", 65: "باران شدید", 71: "برف خفیف", 73: "برف", 75: "برف شدید",
+    80: "رگبار خفیف", 81: "رگبار", 82: "رگبار شدید", 95: "طوفان رعدی",
+    96: "طوفان رعدی با تگرگ", 99: "طوفان رعدی شدید",
+}
+
+
+async def get_weather(city: str) -> str:
+    async with httpx.AsyncClient(timeout=15) as http:
+        g = await http.get("https://geocoding-api.open-meteo.com/v1/search",
+                           params={"name": city, "count": 1, "language": "fa", "format": "json"})
+        g.raise_for_status()
+        results = g.json().get("results") or []
+        if not results:
+            return f"شهر «{city}» پیدا نشد. اسمش رو دقیق‌تر بنویس."
+        place = results[0]
+        f = await http.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": place["latitude"], "longitude": place["longitude"],
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
+            "daily": "temperature_2m_max,temperature_2m_min,weather_code",
+            "timezone": "Asia/Tehran", "forecast_days": 3,
+        })
+        f.raise_for_status()
+    data = f.json()
+    cur = data.get("current") or {}
+    daily = data.get("daily") or {}
+    where = place.get("name", city) + (f"، {place['country']}" if place.get("country") else "")
+    lines = [
+        f"📍 {where}",
+        f"الان: {cur.get('temperature_2m')}°C، حس می‌شه {cur.get('apparent_temperature')}°C، "
+        f"{WEATHER_CODES.get(cur.get('weather_code'), 'نامشخص')}، رطوبت {cur.get('relative_humidity_2m')}٪، "
+        f"باد {cur.get('wind_speed_10m')} km/h",
+    ]
+    labels = ["امروز", "فردا"]
+    rows = zip(daily.get("time", []), daily.get("temperature_2m_max", []),
+               daily.get("temperature_2m_min", []), daily.get("weather_code", []))
+    for i, (day, hi, lo, code) in enumerate(rows):
+        label = labels[i] if i < len(labels) else day
+        lines.append(f"{label}: از {lo}°C تا {hi}°C، {WEATHER_CODES.get(code, 'نامشخص')}")
+    return "\n".join(lines)
+
+
+JALALI_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                 "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+# کلید: weekday() پایتون (دوشنبه=0 … یک‌شنبه=6)
+JALALI_WEEKDAYS = {0: "دوشنبه", 1: "سه‌شنبه", 2: "چهارشنبه", 3: "پنج‌شنبه", 4: "جمعه", 5: "شنبه", 6: "یک‌شنبه"}
+FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
+    g_days = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    if gy > 1600:
+        jy, gy = 979, gy - 1600
+    else:
+        jy, gy = 0, gy - 621
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) - 80 + gd + g_days[gm - 1]
+    jy += 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def persian_date_text(d) -> str:
+    jy, jm, jd = gregorian_to_jalali(d.year, d.month, d.day)
+    return f"{JALALI_WEEKDAYS[d.weekday()]} {str(jd).translate(FA_DIGITS)} {JALALI_MONTHS[jm - 1]} {str(jy).translate(FA_DIGITS)}"
+
+
+async def wiki_search(query: str, lang: str = "fa") -> str:
+    lang = lang if lang in ("fa", "en") else "fa"
+    base = f"https://{lang}.wikipedia.org/w/api.php"
+    async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "nobody-bot/1.0"}) as http:
+        s = await http.get(base, params={"action": "query", "list": "search", "srsearch": query,
+                                         "srlimit": 1, "format": "json"})
+        s.raise_for_status()
+        hits = s.json().get("query", {}).get("search", [])
+        if not hits:
+            return "مقاله‌ای پیدا نشد."
+        title = hits[0]["title"]
+        e = await http.get(base, params={"action": "query", "prop": "extracts|info", "exintro": 1,
+                                         "explaintext": 1, "inprop": "url", "titles": title,
+                                         "redirects": 1, "format": "json"})
+        e.raise_for_status()
+    page = next(iter(e.json().get("query", {}).get("pages", {}).values()), {})
+    extract = (page.get("extract") or "").strip()[:1200]
+    return f"{title}\n{extract}\n{page.get('fullurl', '')}".strip()
+
+
+async def _weather(args, ctx):
+    city = str(args.get("city", "")).strip()[:80]
+    if not city:
+        return "اسم شهر خالیه."
+    try:
+        return await get_weather(city)
+    except Exception:
+        log.exception("weather failed")
+        return "آب‌وهوا الان در دسترس نیست. یه کم بعد دوباره امتحان کن."
+
+
+async def _date(args, ctx):
+    raw = str(args.get("date", "")).strip()
+    try:
+        d = datetime.strptime(raw, "%Y-%m-%d").date() if raw else datetime.now(TEHRAN).date()
+    except ValueError:
+        return "تاریخ باید به شکل YYYY-MM-DD باشه."
+    return persian_date_text(d)
+
+
+async def _wiki(args, ctx):
+    query = str(args.get("query", "")).strip()[:200]
+    if not query:
+        return "عبارت جستجو خالیه."
+    try:
+        return await wiki_search(query, str(args.get("lang", "fa")))
+    except Exception:
+        log.exception("wiki search failed")
+        return "ویکی‌پدیا الان جواب نداد."
+
+
 # ---------- هندلرهای ابزارهای عمومی ----------
 async def _get_time(args, ctx):
     now = datetime.now(TEHRAN)
@@ -506,6 +636,12 @@ PUBLIC_TOOLS = [
     _tool("set_reminder", "Schedule a reminder message. 'at' is local Tehran time in format YYYY-MM-DD HH:MM.",
           {"text": _STR, "at": _STR}, ["text", "at"]),
     _tool("list_reminders", "List the current user's upcoming reminders."),
+    _tool("get_weather", "Get current weather and a 3-day forecast for a city. Accepts Persian or English city names.",
+          {"city": _STR}, ["city"]),
+    _tool("get_date", "Convert a date to the Persian (Jalali) calendar with the weekday. Omit 'date' for today. Format YYYY-MM-DD.",
+          {"date": _STR}),
+    _tool("wiki_search", "Search Wikipedia and return the best matching article summary with its link.",
+          {"query": _STR, "lang": {"type": "string", "enum": ["fa", "en"]}}, ["query"]),
 ]
 
 ADMIN_TOOLS = [
@@ -532,6 +668,9 @@ HANDLERS = {
     "delete_note": _delete_note,
     "set_reminder": _set_reminder,
     "list_reminders": _list_reminders,
+    "get_weather": _weather,
+    "get_date": _date,
+    "wiki_search": _wiki,
     "admin_stats": _admin_stats,
     "admin_list_users": _admin_list_users,
     "admin_ban_user": _admin_ban,
@@ -551,6 +690,9 @@ TOOL_LABELS = {
     "delete_note": "حذف یادداشت",
     "set_reminder": "ثبت یادآوری",
     "list_reminders": "یادآوری‌ها",
+    "get_weather": "آب‌وهوا",
+    "get_date": "تاریخ شمسی",
+    "wiki_search": "ویکی‌پدیا",
     "admin_stats": "آمار",
     "admin_list_users": "جست‌وجوی کاربر",
     "admin_ban_user": "مسدودسازی",
