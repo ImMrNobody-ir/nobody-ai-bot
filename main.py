@@ -26,6 +26,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import features
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -1424,7 +1425,7 @@ async def user_banner(bot: Bot, user):
         name = (user.first_name or "دوست")[:18]
         draw = ImageDraw.Draw(canvas)
         draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
-        draw.text((110, 285), _t(f"سلام {name}", f"Hi {name}"), font=_font(66), fill=(196, 181, 253, 255))
+        _draw_heading(draw, (110, 285), f"سلام {name}", f"Hi {name}", 66, (196, 181, 253, 255))
         draw.text((110, 380), _t(f"{daily} از {window_total(user.id)} توکن",
                                  f"{daily} of {window_total(user.id)} tokens today"), font=_font(40),
                   fill=(255, 255, 255, 235))
@@ -1451,6 +1452,25 @@ def _asset_path(env_name: str, default_rel: str) -> Path:
 TOKENS_BG = _asset_path("TOKENS_CARD_BG", "assets/card_tokens.png")
 HELP_BG = _asset_path("HELP_CARD_BG", "assets/card_help.png")
 WEATHER_BG = _asset_path("WEATHER_CARD_BG", "assets/card_weather.png")
+SUB_BG = _asset_path("SUB_CARD_BG", "assets/card_subscription.png")
+# فونت نستعلیق برای عنوان کارت‌ها. نستعلیق فقط با raqm درست شکل می‌گیره؛ اگه فایل یا raqm نبود، فونت فارسی معمولی استفاده می‌شه
+NASTALIQ_FONT = _asset_path("NASTALIQ_FONT", "fonts/NotoNastaliqUrdu-Regular.ttf")
+NASTALIQ_OK = NASTALIQ_FONT.is_file() and features.check("raqm")
+
+
+def _nastaliq(size: int):
+    return ImageFont.truetype(str(NASTALIQ_FONT), size, layout_engine=ImageFont.Layout.RAQM)
+
+
+def _draw_heading(d, xy, fa_text: str, en_text: str, size: int, fill):
+    """عنوان کارت. با نستعلیق اگه فونتش هست؛ متن خام می‌ره چون شکل‌دهی با خود فونت انجام می‌شه."""
+    if NASTALIQ_OK:
+        try:
+            d.text(xy, fa_text, font=_nastaliq(size), fill=fill, anchor="la", direction="rtl", language="fa")
+            return
+        except OSError:
+            log.warning("nastaliq font could not be loaded")
+    d.text(xy, _t(fa_text, en_text), font=_font(size), fill=fill)
 
 # مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
 BAR_X0, BAR_PITCH, BAR_W, BAR_Y0, BAR_Y1 = 170, 51.3, 41, 411, 493
@@ -1541,7 +1561,7 @@ async def tokens_card_file(bot: Bot, user):
         d = ImageDraw.Draw(img)
         name = (user.first_name or "دوست")[:18]
         d.text((TEXT_X, 130), "nobody", font=_font(96), fill=(255, 255, 255, 255))
-        d.text((TEXT_X, 250), _t(f"سلام {name}", f"Hi {name}"), font=_font(56), fill=(196, 181, 253, 255))
+        _draw_heading(d, (TEXT_X, 250), f"سلام {name}", f"Hi {name}", 56, (196, 181, 253, 255))
         d.text((TEXT_X, 330), _t(f"{daily} از {window_total(user.id)} توکن",
                                  f"{daily} of {window_total(user.id)} tokens today"),
                font=_font(40), fill=(255, 255, 255, 235))
@@ -1558,7 +1578,7 @@ def help_card_file():
     try:
         img = Image.open(HELP_BG).convert("RGBA")
         d = ImageDraw.Draw(img)
-        d.text((130, 135), _t("راهنما", "Help"), font=_font(64), fill=(255, 255, 255, 255))
+        _draw_heading(d, (130, 135), "راهنما", "Help", 64, (255, 255, 255, 255))
         for i, (fa_txt, en_txt) in enumerate(HELP_ITEMS):
             y = 240 + i * 62
             d.text((130, y), _t(f"{i + 1}. {fa_txt}", f"{i + 1}. {en_txt}"),
@@ -1647,7 +1667,7 @@ def weather_card_file(data):
         wind = round(float(data["wind"]))
         d.text((80, 50), "nobody", font=_font(44), fill=white)
         where = str(data["where"])[:26]
-        d.text((80, 116), _t(where, where), font=_font(46), fill=lav)
+        _draw_heading(d, (80, 116), where, where, 46, lav)
         d.text((76, 160), f"{_num(temp)}°", font=_font(150), fill=white)
         d.text((80, 332), _t(data["cond_fa"], data["cond_en"]), font=_font(40), fill=soft)
         line = _t(f"حس {_num(feels)}° · رطوبت {_num(data['humidity'])}٪ · باد {_num(wind)} کیلومتر در ساعت",
@@ -2724,8 +2744,90 @@ def plans_kb():
     ])
 
 
+def sub_status_plain(uid) -> str:
+    """وضعیت اشتراک بدون HTML، برای روی کارت."""
+    if is_admin(uid):
+        return "سازنده‌ای؛ همه‌چی برات بازه"
+    until = sub_until_dt(uid)
+    now = _utc_now()
+    if until is None or until <= now:
+        return "حساب رایگان؛ با پلن، توکن و عکس بیشتر داری"
+    secs = int((until - now).total_seconds())
+    return f"اشتراک فعاله؛ {max((secs + 86399) // 86400, 1)} روز دیگه مونده"
+
+
+def plans_card_data(uid) -> dict:
+    items = list(PLANS.values())[:2]
+    base = items[0] if items else None
+    cards = []
+    for i, p in enumerate(items):
+        saving = None
+        if i > 0 and base:
+            per_day = p["price"] / p["days"]
+            base_day = base["price"] / base["days"]
+            pct = round((1 - per_day / base_day) * 100)
+            saving = pct if pct > 0 else None
+        cards.append({"title": p["title"], "price": p["price"], "days": p["days"], "saving": saving})
+    return {"cards": cards, "status": sub_status_plain(uid)}
+
+
+def _draw_star(d, cx, cy, r, fill):
+    import math
+    pts = []
+    for k in range(10):
+        ang = -math.pi / 2 + k * math.pi / 5
+        rad = r if k % 2 == 0 else r * 0.45
+        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+    d.polygon(pts, fill=fill)
+
+
+def subscription_card_file(data):
+    """کارت صفحه‌ی اشتراک: پلن‌ها روی کارت‌های آماده‌ی پس‌زمینه. اگه نشد None."""
+    if not SUB_BG.is_file():
+        return None
+    try:
+        img = Image.open(SUB_BG).convert("RGBA")
+        if img.size != (1280, 640):
+            img = img.resize((1280, 640), Image.LANCZOS)
+        d = ImageDraw.Draw(img)
+        white = (255, 255, 255, 255)
+        lav = (196, 181, 253, 255)
+        gold = (253, 224, 71, 255)
+        soft = (230, 225, 245, 255)
+        d.text((80, 40), "nobody", font=_font(44), fill=white)
+        _draw_heading(d, (80, 104), "اشتراک", "Subscription", 36, lav)
+        d.text((80, 150), _t(data["status"], data["status"]), font=_font(26), fill=soft)
+        _draw_star(d, 1158, 101, 34, gold)
+
+        slots = [(50, 626), (655, 1230)]
+        last = len(data["cards"]) - 1
+        for idx, (c, (x0, _x1)) in enumerate(zip(data["cards"], slots)):
+            pad = 40
+            accent = gold if (idx == last and last > 0) else lav
+            _draw_heading(d, (x0 + pad, 220), c["title"], c["title"], 40, accent)
+            d.text((x0 + pad, 272), _num(f"{c['price']:,}"), font=_font(66), fill=white)
+            d.text((x0 + pad, 355), _t(f"تومان · {c['days']} روز", f"IRR · {c['days']} days"),
+                   font=_font(28), fill=soft)
+            if c["saving"]:
+                d.text((x0 + pad, 393), _t(f"صرفه‌جویی {_num(c['saving'])}٪ نسبت به ماهانه",
+                                           f"Save {c['saving']}% vs monthly"), font=_font(26), fill=accent)
+            d.text((x0 + pad, 425), _t(f"{SUB_CREDITS_PER_WINDOW} توکن · {SUB_IMAGE_WEEKLY_LIMIT} عکس هفتگی",
+                                       f"{SUB_CREDITS_PER_WINDOW} tokens · {SUB_IMAGE_WEEKLY_LIMIT} images/week"),
+                   font=_font(24), fill=soft)
+        d.text((80, 563), _t("یکی از پلن‌ها رو بزن، بعد از واریز رسید رو بفرست",
+                             "Pick a plan, then send the receipt after payment"), font=_font(26), fill=soft)
+        return _card_bytes(img, "subscription.png")
+    except Exception:
+        log.exception("subscription card failed")
+        return None
+
+
 async def send_plans(target: Message, uid: int):
-    await target.answer(plans_text(uid), reply_markup=plans_kb())
+    card = await asyncio.to_thread(subscription_card_file, plans_card_data(uid))
+    if card is not None:
+        await target.answer_photo(card, caption=plans_text(uid), reply_markup=plans_kb())
+    else:
+        await target.answer(plans_text(uid), reply_markup=plans_kb())
 
 
 @router.message(Command("buy"))
