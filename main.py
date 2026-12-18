@@ -154,30 +154,31 @@ ADMIN_HOME = (
     "هر کدوم رو بزنی همون‌جا باز می‌شه 👇"
 )
 USER_WELCOME = (
-    "{icon} <b>{greet} {name}!</b>\n"
-    "<i>🎨 تم امروزت: {theme}</i>\n\n"
-    "من <b>nobody</b> ام، دستیار هوش‌مصنوعی تو.\n\n"
-    "<b>چی کار می‌کنم؟</b>\n"
-    "🧠 جواب هر سوالی با هوش مصنوعی\n"
-    "🖼 تحلیل عکس\n"
-    "🔍 جستجوی وب و خوندن لینک\n"
-    "🧮 ماشین‌حساب فوری و <b>رایگان</b>\n"
-    "⏰ یادداشت و یادآوری\n"
-    "🎨 ساخت عکس با /image\n\n"
-    "🎟 الان <b>{daily}</b> توکن داری؛ هر پیام AI یک توکن.\n"
-    "⏳ هر {hours} ساعت {total} توکن شارژ می‌شه.\n"
-    "👥 توی گروه منشنم کن یا روی پیامم ریپلای بزن."
+    "{icon} <b>{greet}، {name}!</b>\n"
+    "{sep}\n"
+    "من <b>nobody</b>ام؛ دستیار هوش‌مصنوعی تو 🤍\n\n"
+    "<b>هر کاری که بخوای:</b>\n"
+    "▸ 🧠 هر سوالی با هوش مصنوعی\n"
+    "▸ 🖼 تحلیل عکس و خوندن لینک\n"
+    "▸ 🎨 ساخت عکس با /image\n"
+    "▸ 🧮 ماشین‌حساب فوری و رایگان\n"
+    "▸ ⏰ یادآوری و یادداشت\n\n"
+    "{sep}\n"
+    "🎟 <b>{daily}</b> از {total} توکن  {bar}\n"
+    "{sub}\n"
+    "⏳ شارژ بعدی: {reset}\n\n"
+    "<i>🎨 تم امروزت: {theme} · توی گروه منشنم کن یا ریپلای بزن</i>\n"
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
-EXAMPLES_TEXT = (
-    "💡 <b>چی ازم بپرسی؟</b>\n\n"
-    "🧮 <code>۲۵ × ۱۸ + ۷۰۰ =</code> (فوری و رایگان)\n"
-    "🌦 هوای تهران فردا چطوره؟\n"
-    "📝 یه یادداشت بذار: خرید نون و پنیر\n"
-    "⏰ ساعت ۲۰ یادم بنداز قرص بخورم\n"
-    "🔗 یه لینک بفرست تا خلاصه‌اش کنم\n"
-    "🖼 یه عکس بفرست تا توضیحش بدم"
-)
+def examples_text() -> str:
+    return card("💡", "چی ازم بپرسی؟", (
+        "▸ 🧮 <code>۲۵ × ۱۸ + ۷۰۰ =</code> ← فوری و رایگان\n"
+        "▸ 🌦 هوای تهران فردا چطوره؟\n"
+        "▸ 📝 یه یادداشت بذار: خرید نون و پنیر\n"
+        "▸ ⏰ ساعت ۲۰ یادم بنداز قرص بخورم\n"
+        "▸ 🔗 یه لینک بفرست تا خلاصه‌اش کنم\n"
+        "▸ 🖼 یه عکس بفرست تا توضیحش بدم"
+    ), footer="هر کدوم رو بفرستی، همون‌جا جوابت رو می‌گیری.")
 
 BOT = None            # بعد از اجرا مقداردهی می‌شه
 BOT_USERNAME = ""
@@ -460,7 +461,8 @@ def migrate_credits():
                       ("bonus", "INTEGER DEFAULT 0"),
                       ("credits_day", "TEXT"),
                       ("theme", "INTEGER DEFAULT 0"),
-                      ("sub_until", "TEXT")):
+                      ("sub_until", "TEXT"),
+                      ("menu_msg", "INTEGER")):
         if name not in cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
     conn.commit()
@@ -1161,6 +1163,24 @@ async def run_agent(msgs, ctx, ui):
 LONG_ANSWER = 500
 
 
+THINK_FRAMES = [
+    ("✨", "دارم فکر می‌کنم"),
+    ("🔍", "دارم می‌گردم"),
+    ("🧩", "دارم جواب رو می‌چینم"),
+    ("✍️", "دارم می‌نویسم"),
+]
+
+
+async def _think_loop(msg: Message):
+    """نقطه‌ها هر ۱.۵ ثانیه عوض می‌شن و متن هر ~۴.۵ ثانیه. تا اولین تیکه‌ی جواب ادامه داره."""
+    tick = 0
+    while True:
+        icon, label = THINK_FRAMES[(tick // 3) % len(THINK_FRAMES)]
+        await safe_edit(msg, f"{icon} <i>{label}{'.' * (tick % 3 + 1)}</i>")
+        tick += 1
+        await asyncio.sleep(1.5)
+
+
 class ReplyUI:
     """نمایش زنده‌ی جواب توی یک پیام. پیام وضعیت ابزار هم همین‌جا نشون داده می‌شه."""
 
@@ -1169,8 +1189,20 @@ class ReplyUI:
         self.buf: list[str] = []
         self.last = 0.0
         self.shown = False
+        self.anim = None
+
+    def start_thinking(self):
+        self.anim = asyncio.create_task(_think_loop(self.msg))
+
+    async def stop_thinking(self):
+        task, self.anim = self.anim, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def text(self, piece):
+        if self.anim is not None:
+            await self.stop_thinking()
         self.buf.append(piece)
         self.shown = True
         if time.monotonic() - self.last > 0.9:
@@ -1178,11 +1210,13 @@ class ReplyUI:
             await safe_edit(self.msg, esc("".join(self.buf)[:2800]))
 
     async def status(self, s):
+        await self.stop_thinking()
         self.buf = []
         self.last = 0.0
         await safe_edit(self.msg, s)
 
     async def finish(self, text, markup=None):
+        await self.stop_thinking()
         body = esc(text[:2800])
         if len(text) >= LONG_ANSWER:
             # جواب بلند: داخل blockquote جمع‌شونده، با یه سربرگ کوچک
@@ -1651,13 +1685,13 @@ def back_kb():
 
 def user_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
-        btn("💡 نمونه سؤال", "examples", "primary"),
         btn("🎟 توکن‌هام", "credits", "primary"),
-    ], [
-        btn("❓ راهنما", "help", "primary"),
-        btn("🔄 ریست گفتگو", "reset", "danger"),
-    ], [
         btn("⭐ اشتراک", "buy", "success"),
+    ], [
+        btn("💡 نمونه سؤال", "examples", "primary"),
+        btn("❓ راهنما", "help", "primary"),
+    ], [
+        btn("🔄 ریست گفتگو", "reset", "danger"),
     ]])
 
 
@@ -1744,7 +1778,7 @@ def help_text():
         "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
         "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
-        "• /image توضیح ← ساخت عکس (۵ توکن، ۲ بار در هفته)\n"
+        f"• /image توضیح ← ساخت عکس ({IMAGE_TOKEN_COST} توکن، {IMAGE_WEEKLY_LIMIT} بار در هفته)\n"
         "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -1802,14 +1836,27 @@ async def cmd_start(message: Message):
         await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
     else:
         theme = rotate_theme(message.from_user.id)
-        welcome = USER_WELCOME.format(name=name, daily=credits_info(message.from_user.id)[0],
-                                      hours=CREDIT_WINDOW_HOURS, total=window_total(message.from_user.id), greet=greeting(),
-                                      icon=theme["welcome"], theme=theme["name"])
+        uid = message.from_user.id
+        daily, _bonus = credits_info(uid)
+        total = window_total(uid)
+        welcome = USER_WELCOME.format(name=name, daily=daily, total=total, bar=bar(daily, total),
+                                      sub=sub_line(uid), reset=reset_in_text(uid), greet=greeting(),
+                                      icon=theme["welcome"], theme=theme["name"], sep=SEP)
         banner = await user_banner(message.bot, message.from_user)
+        private = message.chat.type == "private"
+        old = db_run("SELECT menu_msg FROM users WHERE id=?", (uid,), "one") if private else None
         if banner is None:
-            await send_screen(message, welcome, user_home_kb())
+            sent = await message.answer(welcome, reply_markup=user_home_kb())
         else:
-            await message.answer_photo(photo=banner, caption=welcome, reply_markup=user_home_kb())
+            sent = await message.answer_photo(photo=banner, caption=welcome, reply_markup=user_home_kb())
+        if private:
+            # منوی جدید ثبت می‌شه و قدیمی بعد از ارسال جدید پاک می‌شه تا اگه ارسال شکست خورد، منو از دست نره
+            db_exec("UPDATE users SET menu_msg=? WHERE id=?", (sent.message_id, uid))
+            if old and old["menu_msg"] and old["menu_msg"] != sent.message_id:
+                try:
+                    await message.bot.delete_message(message.chat.id, old["menu_msg"])
+                except Exception as e:  # پیام قبلاً پاک شده یا بیشتر از ۴۸ ساعت گذشته
+                    log.debug("old menu delete skipped: %s", e)
 
 
 @router.message(Command("admin"))
@@ -2149,7 +2196,7 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
     if action == "examples":
         await cb.answer()
-        await cb.message.answer(EXAMPLES_TEXT)
+        await cb.message.answer(examples_text())
         return
 
     if action == "buy":
@@ -2402,6 +2449,7 @@ async def run_once(message: Message, bot: Bot, msgs: list, header: str = "") -> 
             return None
     placeholder = await message.reply("✨ <i>دارم فکر می‌کنم…</i>")
     ui = ReplyUI(placeholder)
+    ui.start_thinking()
     ctx = {"user_id": user.id, "chat_id": message.chat.id, "is_admin": admin, "bot": bot, "no_tools": True}
     typing_task = asyncio.create_task(keep_typing(bot, message.chat.id))
     try:
@@ -2411,6 +2459,7 @@ async def run_once(message: Message, bot: Bot, msgs: list, header: str = "") -> 
         typing_task.cancel()
         if kind:
             refund_credit(user.id, kind)
+        await ui.stop_thinking()
         await safe_edit(placeholder, "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن.")
         return None
     typing_task.cancel()
@@ -2418,6 +2467,7 @@ async def run_once(message: Message, bot: Bot, msgs: list, header: str = "") -> 
     if not answer:
         if kind:
             refund_credit(user.id, kind)
+        await ui.stop_thinking()
         await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره امتحان کن.")
         return None
     await ui.finish(f"{header}\n\n{answer}" if header else answer)
@@ -2884,6 +2934,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
 
     placeholder = await message.reply("✨ <i>دارم فکر می‌کنم…</i>")
     ui = ReplyUI(placeholder)
+    ui.start_thinking()
     ctx = {
         "user_id": user.id,
         "chat_id": message.chat.id,
@@ -2899,6 +2950,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         if kind:
             refund_credit(user.id, kind)
         err = NO_VISION_TEXT if photo is not None else "⚠️ سرویس هوش مصنوعی جواب نداد. یه کم بعد دوباره امتحان کن."
+        await ui.stop_thinking()
         await safe_edit(placeholder, err)
         return
 
@@ -2907,6 +2959,7 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
     if not answer:
         if kind:
             refund_credit(user.id, kind)
+        await ui.stop_thinking()
         await safe_edit(placeholder, "⚠️ جوابی نگرفتم. دوباره بپرس.")
         return
 
