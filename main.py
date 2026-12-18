@@ -1636,6 +1636,8 @@ def weather_card_file(data):
         return None
     try:
         img = Image.open(WEATHER_BG).convert("RGBA")
+        if img.size != (1280, 640):  # مختصات کارت برای ۱۲۸۰×۶۴۰ تنظیم شده؛ هر اندازه‌ی دیگه رو همین‌جا جابه‌جا می‌کنیم
+            img = img.resize((1280, 640), Image.LANCZOS)
         d = ImageDraw.Draw(img)
         white = (255, 255, 255, 255)
         lav = (196, 181, 253, 255)
@@ -1648,7 +1650,7 @@ def weather_card_file(data):
         d.text((80, 116), _t(where, where), font=_font(46), fill=lav)
         d.text((76, 160), f"{_num(temp)}°", font=_font(150), fill=white)
         d.text((80, 332), _t(data["cond_fa"], data["cond_en"]), font=_font(40), fill=soft)
-        line = _t(f"حس {_num(feels)}° · رطوبت {_num(data['humidity'])}٪ · باد {_num(wind)} km/h",
+        line = _t(f"حس {_num(feels)}° · رطوبت {_num(data['humidity'])}٪ · باد {_num(wind)} کیلومتر در ساعت",
                   f"Feels {_num(feels)}° · Humidity {_num(data['humidity'])}% · Wind {_num(wind)} km/h")
         d.text((80, 392), line, font=_font(28), fill=soft)
         _draw_weather_icon(img, data["kind"], 1050, 231, 105)
