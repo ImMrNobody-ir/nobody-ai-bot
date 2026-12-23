@@ -343,9 +343,10 @@ router = Router()
 
 # ---------- دیتابیس ----------
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.executescript(
         """
+        PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY,
             username TEXT,
@@ -403,12 +404,27 @@ def init_db():
     init_tools_db()
 
 
+_setting_cache: dict[str, tuple[object, float]] = {}
+
+
 def get_setting(key, default):
-    row = db_run("SELECT value FROM settings WHERE key=?", (key,), "one")
-    return row["value"] if row else default
+    now = time.monotonic()
+    hit = _setting_cache.get(key)
+    if hit is None or hit[1] <= now:
+        row = db_run("SELECT value FROM settings WHERE key=?", (key,), "one")
+        val = row["value"] if row else None
+        _setting_cache[key] = (val, now + 5)
+    else:
+        val = hit[0]
+    return val if val is not None else default
 
 
 def set_setting(key, value):
+    _set_setting_db(key, value)
+    _setting_cache.pop(key, None)
+
+
+def _set_setting_db(key, value):
     if value is None:
         db_run("DELETE FROM settings WHERE key=?", (key,))
     else:
@@ -469,7 +485,7 @@ def chat_key(chat_id):
 # ---------- توکن روزانه ----------
 def migrate_credits():
     """ستون‌های توکن رو به دیتابیس قبلی هم اضافه می‌کنه."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     for name, ddl in (("daily_left", "INTEGER DEFAULT 0"),
                       ("bonus", "INTEGER DEFAULT 0"),
@@ -989,7 +1005,7 @@ def get_http() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None:
         _http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0),
+            timeout=httpx.Timeout(connect=5.0, read=45.0, write=10.0, pool=5.0),
             limits=httpx.Limits(max_keepalive_connections=10),
         )
     return _http_client
@@ -1245,16 +1261,25 @@ class ReplyUI:
 
 
 # ---------- کانال اجباری ----------
+_member_cache: dict[int, tuple[bool, float]] = {}
+
+
 async def is_channel_member(bot: Bot, uid: int) -> bool:
     if not FORCE_CHANNEL or is_admin(uid):
         return True
+    hit = _member_cache.get(uid)
+    if hit and hit[1] > time.monotonic():
+        return hit[0]
     try:
         m = await bot.get_chat_member(FORCE_CHANNEL, uid)
-        return m.status in ("member", "administrator", "creator", "restricted")
+        ok = m.status in ("member", "administrator", "creator", "restricted")
     except Exception as e:
-        # اگه ربات توی کانال ادمین نباشه یا تنظیمات غلط باشه، همه رو بلاک نکنیم
+        # اگه ربات توی کانال ادمین نباشه یا تنظیمات غلط باشه، همه رو بلاک نکنیم (و کش نکنیم)
         log.warning("force channel check failed: %s", e)
         return True
+    # عضو شده: ۲ دقیقه کش؛ نشده: ۱۰ ثانیه، تا بعد از عضو شدن زود معلوم بشه
+    _member_cache[uid] = (ok, time.monotonic() + (120 if ok else 10))
+    return ok
 
 
 def join_kb():
@@ -1269,7 +1294,7 @@ def join_kb():
 def make_backup() -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = Path(f"backup_{stamp}.db")
-    src = sqlite3.connect(DB_PATH)
+    src = sqlite3.connect(DB_PATH, timeout=10)
     dst = sqlite3.connect(path)
     try:
         src.backup(dst)
