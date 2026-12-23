@@ -1839,11 +1839,12 @@ def back_kb():
 def user_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("🎟 توکن‌هام", "credits", "primary"),
+        btn("👤 پروفایلم", "profile", "primary"),
+    ], [
         btn("⭐ اشتراک", "buy", "success"),
-    ], [
         btn("💡 نمونه سؤال", "examples", "primary"),
-        btn("❓ راهنما", "help", "primary"),
     ], [
+        btn("❓ راهنما", "help", "primary"),
         btn("🔄 ریست گفتگو", "reset"),
     ]])
 
@@ -2040,6 +2041,52 @@ async def cmd_stats(message: Message):
 @router.message(Command("help"))
 async def cmd_help(message: Message):
     await send_help(message)
+
+
+def current_plan_title(uid) -> str | None:
+    """اسم آخرین پلن تأییدشده‌ی کاربر، یا None."""
+    row = db_run("SELECT plan FROM payments WHERE user_id=? AND status='approved' "
+                 "ORDER BY id DESC LIMIT 1", (uid,), "one")
+    if row and row["plan"] in PLANS:
+        return PLANS[row["plan"]]["title"]
+    return None
+
+
+def profile_text(user) -> str:
+    uid = user.id
+    row = get_user(uid)
+    msgs = row["msg_count"] or 0
+    if is_admin(uid):
+        plan, status = "سازنده", "👑 سازنده"
+        tokens_line = "♾ نامحدود"
+    else:
+        daily, bonus = credits_info(uid)
+        total = window_total(uid)
+        if row["is_banned"]:
+            status = "🚫 مسدود"
+        elif sub_active(uid):
+            status = "⭐ فعال"
+        else:
+            status = "🆓 رایگان"
+        plan = (current_plan_title(uid) or "رایگان") if sub_active(uid) else "رایگان"
+        tokens_line = f"<b>{daily}</b> از {total}  {bar(daily, total)}"
+        if bonus:
+            tokens_line += f"\n🎁 هدیه: <b>{bonus}</b>"
+    body = "\n".join([
+        f"🆔 شناسه: <code>{uid}</code>",
+        f"💎 پلن: <b>{plan}</b>",
+        f"🎟 توکن: {tokens_line}",
+        f"📊 تعداد پیام‌ها: <b>{msgs}</b>",
+        "",
+        f"⚡ وضعیت: {status}",
+    ])
+    return card("👤", "پروفایل من", body, footer="برای توکن و عکس بیشتر: /buy")
+
+
+@router.message(Command("profile"))
+async def cmd_profile(message: Message):
+    upsert_user(message.from_user)
+    await message.answer(profile_text(message.from_user), reply_markup=back_kb())
 
 
 @router.message(Command("tokens"))
@@ -2371,6 +2418,11 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if action == "credits":
         await cb.answer()
         await send_credits(cb.message, cb.from_user)
+        return
+
+    if action == "profile":
+        await cb.answer()
+        await cb.message.answer(profile_text(cb.from_user), reply_markup=back_kb())
         return
 
     if action == "reset":
