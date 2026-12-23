@@ -47,6 +47,11 @@ from dotenv import load_dotenv
 from tools import (
     TEHRAN,
     TOOL_LABELS,
+    list_memories,
+    forget_memories,
+    memory_block,
+    memory_enabled,
+    set_memory_enabled,
     tool_status_text,
     cancel_pending,
     confirm_pending,
@@ -873,7 +878,8 @@ def system_prompt_for(uid):
     extra = ""
     if not is_admin(uid):
         extra = "اگه این کاربر درخواست مدیریتی داد (بن، پیام همگانی، آمار و...)، بگو که فقط سازنده می‌تونه انجامش بده.\n"
-    return f"{base}\n\n{persona}\n\n{TOOL_RULES}\n{extra}زمان فعلی (تهران): {now}"
+    mem = memory_block(uid)
+    return f"{base}\n\n{persona}\n\n{TOOL_RULES}\n{extra}{mem}زمان فعلی (تهران): {now}"
 
 
 # ---------- لاگ زنده برای سازنده ----------
@@ -1943,7 +1949,8 @@ def help_text():
         "💬 <b>گفتگو</b>\n"
         "• هر سوالی توی پیوی بپرس\n"
         f"• توی گروه منشنم کن (@{BOT_USERNAME}) یا ریپلای بزن\n"
-        "• عکس بفرست تا توضیحش بدم\n\n"
+        "• عکس بفرست تا توضیحش بدم\n"
+        "• PDF یا فایل متنی بفرست تا خلاصه‌ش کنم (سؤال‌های بعدی تا ۳۰ دقیقه)\n\n"
         "⚡ <b>ابزارها</b>\n"
         "• عبارت ریاضی ← فوری و رایگان\n"
         "• «ساعت ۲۰ یادم بنداز…» ← یادآوری\n"
@@ -1958,6 +1965,9 @@ def help_text():
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
         "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
         f"• /image توضیح ← ساخت عکس ({IMAGE_TOKEN_COST} توکن، {IMAGE_WEEKLY_LIMIT} بار در هفته)\n"
+        "• /profile ← پروفایلت: پلن، توکن و وضعیت\n"
+        "• /memory ← حافظه‌ی بلندمدت (/memory on یا off)\n"
+        "• /forget شماره یا all ← پاک‌کردن حافظه\n"
         "• /reset ← پاک‌کردن گفتگو\n"
         "• /stats ← آمار (فقط سازنده)"
     )
@@ -2053,6 +2063,50 @@ async def cmd_admin(message: Message):
 async def cmd_reset(message: Message):
     clear_history(chat_key(message.chat.id))
     await message.reply("🔄 گفتگو ریست شد.")
+
+
+@router.message(Command("memory"))
+async def cmd_memory(message: Message, command: CommandObject):
+    upsert_user(message.from_user)
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply("این دستور فقط توی پیوی کار می‌کنه 🔒")
+        return
+    uid = message.from_user.id
+    arg = (command.args or "").strip().lower()
+    if arg in ("on", "روشن"):
+        set_memory_enabled(uid, True)
+        await message.reply("🧠 حافظه روشن شد. هر وقت بگی «یادت باشه…» ذخیره می‌کنم.")
+        return
+    if arg in ("off", "خاموش"):
+        set_memory_enabled(uid, False)
+        await message.reply("🧠 حافظه خاموش شد. موارد قبلی هم سر جاشون هستن؛ با /forget all پاکشون کن.")
+        return
+    rows = list_memories(uid)
+    status = "🟢 روشن" if memory_enabled(uid) else "🔴 خاموش"
+    items = "\n".join(f"<code>#{r['id']}</code> · {esc(r['content'])}" for r in rows) or "هنوز چیزی ذخیره نکردم."
+    await message.reply(card(
+        "🧠", "حافظه‌ی من", f"وضعیت: <b>{status}</b>\n\n{items}",
+        footer="پاک کردن: /forget شماره یا /forget all · روشن و خاموش: /memory on یا off",
+    ))
+
+
+@router.message(Command("forget"))
+async def cmd_forget(message: Message, command: CommandObject):
+    upsert_user(message.from_user)
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply("این دستور فقط توی پیوی کار می‌کنه 🔒")
+        return
+    uid = message.from_user.id
+    arg = (command.args or "").strip().lower()
+    if arg in ("all", "همه"):
+        n = forget_memories(uid)
+        await message.reply(f"🧹 {n} مورد پاک شد.")
+        return
+    if not arg.isdigit():
+        await message.reply("بنویس: /forget شماره یا /forget all")
+        return
+    n = forget_memories(uid, int(arg))
+    await message.reply("🧹 پاک شد." if n else "همچین شماره‌ای پیدا نکردم.")
 
 
 @router.message(Command("stats"))
