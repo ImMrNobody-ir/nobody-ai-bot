@@ -162,10 +162,13 @@ USER_WELCOME = (
     "من <b>nobody</b>ام؛ دستیار هوش‌مصنوعی تو 🤍\n\n"
     "<b>هر کاری که بخوای:</b>\n"
     "▸ 🧠 هر سوالی با هوش مصنوعی\n"
-    "▸ 🖼 تحلیل عکس و خوندن لینک\n"
+    "▸ 🖼 تحلیل عکس و بهتر کردنش با /enhance\n"
+    "▸ 📄 خلاصه‌ی PDF و فایل متنی\n"
     "▸ 🎨 ساخت عکس با /image\n"
+    "▸ 🌐 ترجمه‌ی هر پیام با /translate\n"
+    "▸ 🧑‍🏫 معلم خصوصی با /quiz\n"
     "▸ 🧮 ماشین‌حساب فوری و رایگان\n"
-    "▸ ⏰ یادآوری و یادداشت\n\n"
+    "▸ ⏰ یادآوری، یادداشت و آب‌وهوا\n\n"
     "{sep}\n"
     "🎟 <b>{daily}</b> از {total} توکن  {bar}\n"
     "{sub}\n"
@@ -180,7 +183,9 @@ def examples_text() -> str:
         "▸ 📝 یه یادداشت بذار: خرید نون و پنیر\n"
         "▸ ⏰ ساعت ۲۰ یادم بنداز قرص بخورم\n"
         "▸ 🔗 یه لینک بفرست تا خلاصه‌اش کنم\n"
-        "▸ 🖼 یه عکس بفرست تا توضیحش بدم"
+        "▸ 📄 یه PDF بفرست تا خلاصه‌ش کنم\n"
+        "▸ 🖼 یه عکس بفرست تا توضیحش بدم\n"
+        "▸ 🌐 روی یه پیام ریپلای بزن و /translate بزن"
     ), footer="هر کدوم رو بفرستی، همون‌جا جوابت رو می‌گیری.")
 
 BOT = None            # بعد از اجرا مقداردهی می‌شه
@@ -374,6 +379,12 @@ def init_db():
             status TEXT DEFAULT 'pending',
             created_at TEXT,
             decided_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS docs (
+            user_id INTEGER PRIMARY KEY,
+            name TEXT,
+            content TEXT,
+            created_at TEXT
         );
         CREATE TABLE IF NOT EXISTS feedback (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2759,7 +2770,7 @@ def plans_text(uid) -> str:
 
 def plans_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [btn(f"{p['title']} — {p['price']:,} ت", f"plan:{key}", "success")] for key, p in PLANS.items()
+        [btn(f"{p['title']} · {p['price']:,} تومان", f"plan:{key}", "success")] for key, p in PLANS.items()
     ])
 
 
@@ -3059,6 +3070,118 @@ async def photo_chat(message: Message, bot: Bot):
 
 
 DEFAULT_IMAGE_QUESTION = "این عکس رو توضیح بده و اگه متنی توشه بخونش."
+
+# ---------- خلاصه‌ی فایل (PDF و فایل متنی) ----------
+DOC_MAX_BYTES = 10 * 1024 * 1024
+DOC_MAX_CHARS = 30000          # حدود ۸–۱۰ هزار توکن؛ بیشتر از این بریده می‌شه
+DOC_TTL_MINUTES = 30           # بعد از این مدت، سؤال‌های بعدی دیگه فایل رو نمی‌بینن
+DOC_MAX_PDF_PAGES = 200
+DOC_TEXT_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml",
+    ".ini", ".cfg", ".sql", ".html", ".htm", ".py", ".js", ".ts", ".java",
+    ".c", ".cpp", ".h", ".go", ".rs", ".php", ".sh", ".rb", ".kt", ".swift",
+}
+DEFAULT_DOC_QUESTION = "این فایل رو خلاصه کن و نکته‌های مهمش رو بگو."
+NO_PDF_TEXT = "🔍 توی این PDF متنی پیدا نکردم. احتمالاً اسکنیه؛ اگه متنش قابل انتخابه، دوباره بفرست."
+UNSUPPORTED_DOC = "این نوع فایل رو نمی‌خونم. PDF یا فایل متنی (txt، md، csv، json، کد) بفرست."
+
+
+def extract_document_text(data: bytes, ext: str):
+    """متن فایل رو درمیاره. برمی‌گردونه (متن، پیام خطا). متن می‌تونه خالی باشه."""
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return None, "پشتیبانی از PDF روی سرور فعال نیست (کتابخونه‌ی pypdf نصب نیست)."
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            if reader.is_encrypted:
+                try:
+                    reader.decrypt("")
+                except Exception:
+                    return None, "این PDF رمز داره و نمی‌تونم بازش کنم."
+            parts = [page.extract_text() or "" for page in reader.pages[:DOC_MAX_PDF_PAGES]]
+            text = "\n".join(parts)
+        except Exception:
+            log.exception("pdf parse failed")
+            return None, "این PDF خونده نشد. شاید خرابه."
+    elif ext in DOC_TEXT_EXTS:
+        text = data.decode("utf-8", errors="replace")
+    else:
+        return None, UNSUPPORTED_DOC
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text, ""
+
+
+def save_doc(uid: int, name: str, content: str):
+    db_run("INSERT OR REPLACE INTO docs (user_id, name, content, created_at) VALUES (?,?,?,?)",
+           (uid, name, content, _utc_now().strftime(_WINDOW_FMT)))
+
+
+def active_doc(uid: int):
+    """آخرین فایل کاربر، اگه هنوز توی بازه‌ی DOC_TTL_MINUTES باشه. (نام، متن) یا None."""
+    row = db_run("SELECT name, content, created_at FROM docs WHERE user_id=?", (uid,), "one")
+    if not row:
+        return None
+    try:
+        created = datetime.strptime(row["created_at"], _WINDOW_FMT).replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+    if _utc_now() - created > timedelta(minutes=DOC_TTL_MINUTES):
+        return None
+    return row["name"], row["content"]
+
+
+@router.message(F.document)
+async def document_chat(message: Message, bot: Bot):
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+    caption = (message.caption or "").strip()
+    question = await group_filter(message, bot, caption, default=DEFAULT_DOC_QUESTION)
+    if question is None:
+        return
+
+    upsert_user(user)
+    row = get_user(user.id)
+    if row["is_banned"] and not is_admin(user.id):
+        log_banned_attempt(user)
+        return
+    if not await is_channel_member(bot, user.id):
+        await message.reply(JOIN_TEXT, reply_markup=join_kb())
+        return
+
+    doc = message.document
+    if (doc.file_size or 0) > DOC_MAX_BYTES:
+        await message.reply("این فایل خیلی بزرگه. حداکثر ۱۰ مگابایت.")
+        return
+    name = doc.file_name or "فایل"
+    ext = Path(name).suffix.lower()
+    if ext != ".pdf" and ext not in DOC_TEXT_EXTS:
+        await message.reply(UNSUPPORTED_DOC)
+        return
+
+    try:
+        buf = io.BytesIO()
+        await bot.download(doc, destination=buf)
+    except Exception:
+        log.exception("doc download failed")
+        await message.reply("⚠️ فایل رو نتونستم بگیرم. دوباره بفرست.")
+        return
+
+    text, err = await asyncio.to_thread(extract_document_text, buf.getvalue(), ext)
+    if err:
+        await message.reply(f"⚠️ {esc(err)}")
+        return
+    if not text:
+        await message.reply(NO_PDF_TEXT if ext == ".pdf" else "این فایل خالیه 🤷")
+        return
+
+    if len(text) > DOC_MAX_CHARS:
+        text = text[:DOC_MAX_CHARS] + "\n\n[ادامه‌ی فایل به خاطر طولش بریده شد]"
+    save_doc(user.id, name, text)
+    await handle_question(message, bot, question, doc=(name, text))
+
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 NO_VISION_TEXT = "⚠️ هیچ‌کدوم از مدل‌های فعلی عکس رو نفهمیدن. VISION_MODEL رو تنظیم کن یا یه مدل دیگه بذار."
 INLINE_TIMEOUT = 9  # تلگرام برای جواب حالت اینلاین وقت کمی می‌ده
@@ -3088,7 +3211,7 @@ async def download_image(bot: Bot, photo) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-async def handle_question(message: Message, bot: Bot, text: str, photo=None):
+async def handle_question(message: Message, bot: Bot, text: str, photo=None, doc=None):
     """منطق مشترک پیام‌های متنی و عکس: بن، کانال، ریت‌لیمیت، ماشین‌حساب، توکن و جواب مدل."""
     user = message.from_user
     upsert_user(user)
@@ -3122,6 +3245,11 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
         await message.reply("این عکس خیلی بزرگه. یه نسخه‌ی کوچک‌تر بفرست (حداکثر ۵ مگابایت).")
         return
 
+    # فایل تازه‌ی این پیام، یا فایل آپلودشده‌ی قبلی (تا ۳۰ دقیقه) برای سؤال‌های بعدی
+    upload = doc is not None
+    if doc is None and photo is None:
+        doc = active_doc(user.id)
+
     # هر پیام AI یک توکن می‌خواد؛ سازنده نامحدوده
     kind = None
     if not is_admin(user.id):
@@ -3135,9 +3263,11 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None):
 
     key = chat_key(message.chat.id)
     speaker = f"{user.first_name}: " if is_group else ""
-    history_text = speaker + ("[عکس] " if photo is not None else "") + text
+    history_text = speaker + ("[عکس] " if photo is not None else "") + (f"[فایل: {doc[0]}] " if upload else "") + text
 
     user_content = history_text
+    if doc is not None and photo is None:
+        user_content = f"متن فایل «{doc[0]}»:\n<<<\n{doc[1]}\n>>>\n\n{history_text}"
     if photo is not None:
         try:
             image_url = await download_image(bot, photo)
