@@ -35,7 +35,7 @@ MAX_PAGE_CHARS = 4000
 
 # ---------- دیتابیس ----------
 def db_run(sql, args=(), fetch=None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         cur = conn.execute(sql, args)
@@ -51,7 +51,7 @@ def db_run(sql, args=(), fetch=None):
 
 def db_exec(sql, args=()):
     """برای UPDATE/DELETE؛ تعداد ردیف‌های تغییرکرده رو برمی‌گردونه."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     try:
         cur = conn.execute(sql, args)
         conn.commit()
@@ -61,7 +61,7 @@ def db_exec(sql, args=()):
 
 
 def init_tools_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS notes (
