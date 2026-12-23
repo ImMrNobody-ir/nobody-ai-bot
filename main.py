@@ -319,7 +319,7 @@ def features_kb():
     rows = [items[i:i + 2] for i in range(0, len(items), 2)]
     rows.append([btn("🔴 خاموش کردن ربات" if bot_on() else "🟢 روشن کردن ربات", "power",
                      "danger" if bot_on() else "success")])
-    rows.append([btn("🔙 بازگشت", "home", "primary")])
+    rows.append([btn("🔙 بازگشت", "home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1261,7 +1261,7 @@ def join_kb():
     url = f"https://t.me/{FORCE_CHANNEL.lstrip('@')}"
     return InlineKeyboardMarkup(inline_keyboard=[
         [url_btn("📣 عضو کانال شو", url, "primary")],
-        [btn("✅ عضو شدم", "joincheck", "success")],
+        [btn("✅ عضو شدم، ادامه بده", "joincheck", "success")],
     ])
 
 
@@ -1794,11 +1794,11 @@ def feedback_kb(fid):
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats", "primary")],
-        [btn("📢 پیام همگانی", "broadcast", "success"), btn("📤 خروجی CSV", "csv", "primary")],
-        [btn("✏️ پرامپت", "prompt", "success"), btn("🧠 تغییر مدل", "model", "success")],
-        [btn("🔌 انتخاب API", "api", "success"), btn("💾 بک‌آپ الان", "backup", "primary")],
+        [btn("📢 پیام همگانی", "broadcast", "success"), btn("📤 خروجی CSV", "csv")],
+        [btn("✏️ پرامپت", "prompt"), btn("🧠 تغییر مدل", "model")],
+        [btn("🔌 انتخاب API", "api"), btn("💾 بک‌آپ الان", "backup")],
         [btn("🎛 امکانات و روشن/خاموش", "features", "primary")],
-        [btn("✖️ بستن", "close", "danger")],
+        [btn("✖️ بستن", "close")],
     ])
 
 
@@ -1821,7 +1821,7 @@ def api_kb():
         mark = "✅ " if cur == name else ""
         rows.append([btn(mark + API_LABELS.get(name, name), f"apisel:{name}", "success")])
     rows.append([btn("🔒 فقط همین API: روشن" if strict else "🔓 فقط همین API: خاموش", "apistrict", "primary")])
-    rows.append([btn("🔙 بازگشت", "home", "primary")])
+    rows.append([btn("🔙 بازگشت", "home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1833,7 +1833,7 @@ async def refresh_api_screen(cb: CallbackQuery):
 
 
 def back_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[[btn("🔙 بازگشت", "home", "primary")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("🔙 بازگشت", "home")]])
 
 
 def user_home_kb():
@@ -1844,7 +1844,7 @@ def user_home_kb():
         btn("💡 نمونه سؤال", "examples", "primary"),
         btn("❓ راهنما", "help", "primary"),
     ], [
-        btn("🔄 ریست گفتگو", "reset", "danger"),
+        btn("🔄 ریست گفتگو", "reset"),
     ]])
 
 
@@ -1861,7 +1861,7 @@ def users_kb(rows, page, total):
         nav.append(btn("بعدی ▶️", f"users:{page + 1}", "primary"))
     if nav:
         kb.append(nav)
-    kb.append([btn("🔙 بازگشت", "home", "primary")])
+    kb.append([btn("🔙 بازگشت", "home")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
@@ -2275,7 +2275,7 @@ async def got_broadcast(message: Message, state: FSMContext):
     await state.update_data(text=message.text)
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         btn("✅ ارسال", "bc:go", "success"),
-        btn("❌ انصراف", "bc:no", "danger"),
+        btn("❌ انصراف", "bc:no"),
     ]])
     await message.answer(
         f"📢 <b>پیش‌نمایش:</b>\n\n{esc(message.text)}\n\nارسال کنم؟", reply_markup=kb
@@ -2770,7 +2770,8 @@ def plans_text(uid) -> str:
 
 def plans_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [btn(f"{p['title']} · {p['price']:,} تومان", f"plan:{key}", "success")] for key, p in PLANS.items()
+        [btn(f"{p['title']} · {p['price']:,} تومان" + (" ⭐" if key == "quarter" else ""),
+             f"plan:{key}", "success" if key == "quarter" else None)] for key, p in PLANS.items()
     ])
 
 
