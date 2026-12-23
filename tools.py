@@ -64,6 +64,15 @@ def init_tools_db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            content TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS memory_off (
+            user_id INTEGER PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS notes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER,
@@ -492,6 +501,7 @@ TOOL_ICONS = {
     "save_note": "📝", "list_notes": "📝", "delete_note": "🗑", "set_reminder": "⏰",
     "list_reminders": "⏰", "get_weather": "🌦", "get_date": "📅", "wiki_search": "📖",
     "create_text_file": "📄",
+    "remember": "🧠", "forget_memory": "🧠",
 }
 
 
@@ -668,6 +678,66 @@ async def _admin_send_dm(args, ctx):
 
 
 # ---------- ثبت ابزارها ----------
+MAX_MEMORIES = 30
+MEMORY_MAX_CHARS = 300
+
+
+def memory_enabled(uid) -> bool:
+    return db_run("SELECT 1 FROM memory_off WHERE user_id=?", (uid,), "one") is None
+
+
+def set_memory_enabled(uid, on: bool):
+    if on:
+        db_exec("DELETE FROM memory_off WHERE user_id=?", (uid,))
+    else:
+        db_run("INSERT OR IGNORE INTO memory_off(user_id) VALUES(?)", (uid,))
+
+
+def list_memories(uid):
+    return db_run("SELECT id, content FROM memories WHERE user_id=? ORDER BY id", (uid,), "all")
+
+
+def forget_memories(uid, mid=None) -> int:
+    """mid=None یعنی همه‌ی حافظه‌ها. تعداد پاک‌شده‌ها رو برمی‌گردونه."""
+    if mid is None:
+        return db_exec("DELETE FROM memories WHERE user_id=?", (uid,))
+    return db_exec("DELETE FROM memories WHERE user_id=? AND id=?", (uid, mid))
+
+
+def memory_block(uid) -> str:
+    """بلاک حافظه برای پرامپت سیستم. اگه حافظه خاموش یا خالی باشه، رشته‌ی خالی."""
+    if not memory_enabled(uid):
+        return ""
+    rows = list_memories(uid)
+    if not rows:
+        return ""
+    lines = "\n".join(f"[#{r['id']}] {r['content']}" for r in rows)
+    return ("حافظه‌ی بلندمدت این کاربر (چیزهایی که صریح خواسته به خاطر بسپری). "
+            "فقط وقتی به سؤالش ربط داره ازشون استفاده کن و خودت از اسم حافظه حرفی نزن:\n"
+            f"{lines}\n")
+
+
+async def _remember(args, ctx):
+    uid = ctx["user_id"]
+    if not memory_enabled(uid):
+        return "حافظه‌ی این کاربر خاموشه؛ چیزی ذخیره نمی‌کنم. کاربر می‌تونه با /memory on روشنش کنه."
+    content = str(args.get("content", "")).strip()[:MEMORY_MAX_CHARS]
+    if not content:
+        return "متن حافظه خالیه."
+    if db_run("SELECT COUNT(*) AS c FROM memories WHERE user_id=?", (uid,), "one")["c"] >= MAX_MEMORIES:
+        return "حافظه‌ی این کاربر پُره. کاربر می‌تونه با /forget موارد قدیمی رو پاک کنه."
+    mid = db_run("INSERT INTO memories(user_id, content) VALUES(?, ?)", (uid, content))
+    return f"ذخیره شد (حافظه #{mid})."
+
+
+async def _forget_memory(args, ctx):
+    mid = _to_int(args.get("memory_id"))
+    if mid is None:
+        return "شماره‌ی حافظه معتبر نیست."
+    n = forget_memories(ctx["user_id"], mid)
+    return "پاک شد." if n else "همچین حافظه‌ای پیدا نشد."
+
+
 def _tool(name, description, props=None, required=None):
     return {
         "type": "function",
@@ -698,6 +768,13 @@ PUBLIC_TOOLS = [
           {"note_id": _INT}, ["note_id"]),
     _tool("set_reminder", "Schedule a reminder message. 'at' is local Tehran time in format YYYY-MM-DD HH:MM.",
           {"text": _STR, "at": _STR}, ["text", "at"]),
+    _tool("remember", "Save a fact the user EXPLICITLY asked you to remember, e.g. 'remember that I'm vegetarian'. "
+          "Only when they clearly ask you to remember something. Never save passwords, card or bank numbers, "
+          "ID numbers, or private details about other people.",
+          {"content": _STR}, ["content"]),
+    _tool("forget_memory", "Delete one saved memory by its number, when the user asks you to forget something. "
+          "The numbers appear in the memory list.",
+          {"memory_id": _INT}, ["memory_id"]),
     _tool("list_reminders", "List the current user's upcoming reminders."),
     _tool("get_weather", "Get current weather and a 3-day forecast for a city. Accepts Persian or English city names.",
           {"city": _STR}, ["city"]),
@@ -727,6 +804,8 @@ HANDLERS = {
     "search_web": _search,
     "read_url": _read_url,
     "save_note": _save_note,
+    "remember": _remember,
+    "forget_memory": _forget_memory,
     "list_notes": _list_notes,
     "delete_note": _delete_note,
     "set_reminder": _set_reminder,
@@ -749,6 +828,8 @@ TOOL_LABELS = {
     "search_web": "جستجو در وب",
     "read_url": "خواندن لینک",
     "save_note": "ذخیره یادداشت",
+    "remember": "ذخیره‌ی حافظه",
+    "forget_memory": "پاک‌کردن حافظه",
     "list_notes": "جست‌وجوی یادداشت‌ها",
     "delete_note": "حذف یادداشت",
     "set_reminder": "ثبت یادآوری",
