@@ -1824,11 +1824,11 @@ def feedback_kb(fid):
 
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats", "primary")],
-        [btn("📢 پیام همگانی", "broadcast", "success"), btn("📤 خروجی CSV", "csv")],
+        [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats")],
+        [btn("📢 پیام همگانی", "broadcast"), btn("📤 خروجی CSV", "csv")],
         [btn("✏️ پرامپت", "prompt"), btn("🧠 تغییر مدل", "model")],
         [btn("🔌 انتخاب API", "api"), btn("💾 بک‌آپ الان", "backup")],
-        [btn("🎛 امکانات و روشن/خاموش", "features", "primary")],
+        [btn("🎛 امکانات و روشن/خاموش", "features")],
         [btn("✖️ بستن", "close")],
     ])
 
@@ -1847,11 +1847,11 @@ def api_text():
 def api_kb():
     cur = get_setting("api_pref", "auto")
     strict = get_setting("api_strict", "0") == "1"
-    rows = [[btn(("✅ " if cur == "auto" else "") + "🔀 خودکار (ترتیب پیش‌فرض)", "apisel:auto", "primary")]]
+    rows = [[btn(("✅ " if cur == "auto" else "") + "🔀 خودکار (ترتیب پیش‌فرض)", "apisel:auto")]]
     for name in _configured_names():
         mark = "✅ " if cur == name else ""
-        rows.append([btn(mark + API_LABELS.get(name, name), f"apisel:{name}", "success")])
-    rows.append([btn("🔒 فقط همین API: روشن" if strict else "🔓 فقط همین API: خاموش", "apistrict", "primary")])
+        rows.append([btn(mark + API_LABELS.get(name, name), f"apisel:{name}")])
+    rows.append([btn("🔒 فقط همین API: روشن" if strict else "🔓 فقط همین API: خاموش", "apistrict")])
     rows.append([btn("🔙 بازگشت", "home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1870,12 +1870,12 @@ def back_kb():
 def user_home_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("🎟 توکن‌هام", "credits", "primary"),
-        btn("👤 پروفایلم", "profile", "primary"),
+        btn("👤 پروفایلم", "profile"),
     ], [
         btn("⭐ اشتراک", "buy", "success"),
-        btn("💡 نمونه سؤال", "examples", "primary"),
+        btn("💡 نمونه سؤال", "examples"),
     ], [
-        btn("❓ راهنما", "help", "primary"),
+        btn("❓ راهنما", "help"),
         btn("🔄 ریست گفتگو", "reset"),
     ]])
 
@@ -1885,12 +1885,12 @@ def users_kb(rows, page, total):
     for r in rows:
         icon = "🚫" if r["is_banned"] else "🟢"
         name = r["first_name"] or str(r["id"])
-        kb.append([btn(f"{icon} {name}", f"user:{r['id']}", "danger" if r["is_banned"] else "primary")])
+        kb.append([btn(f"{icon} {name}", f"user:{r['id']}", "danger" if r["is_banned"] else None)])
     nav = []
     if page > 0:
         nav.append(btn("◀️ قبلی", f"users:{page - 1}"))
     if (page + 1) * PAGE_SIZE < total:
-        nav.append(btn("بعدی ▶️", f"users:{page + 1}", "primary"))
+        nav.append(btn("بعدی ▶️", f"users:{page + 1}"))
     if nav:
         kb.append(nav)
     kb.append([btn("🔙 بازگشت", "home")])
@@ -1902,10 +1902,10 @@ def user_kb(uid, banned):
         [btn("🔓 آزاد کردن" if banned else "🚫 مسدود کردن",
              f"{'unban' if banned else 'ban'}:{uid}",
              "success" if banned else "danger")],
-        [btn("🧹 پاک کردن تاریخچه", f"clearh:{uid}", "primary"),
-         btn("💬 پیام مستقیم", f"dm:{uid}", "success")],
-        [btn("🎁 هدیه توکن", f"gift:{uid}", "success")],
-        [btn("🔙 لیست کاربران", "users:0", "primary")],
+        [btn("🧹 پاک کردن تاریخچه", f"clearh:{uid}"),
+         btn("💬 پیام مستقیم", f"dm:{uid}")],
+        [btn("🎁 هدیه توکن", f"gift:{uid}")],
+        [btn("🔙 لیست کاربران", "users:0")],
     ])
 
 
@@ -2018,6 +2018,18 @@ async def show_user(cb: CallbackQuery, uid: int):
 
 # ---------- دستورات ----------
 @router.message(CommandStart())
+def user_welcome_text(user, theme=None) -> str:
+    """متن منوی اصلی کاربر عادی. theme اگه نباشه، تم فعلی خونده می‌شه."""
+    uid = user.id
+    name = esc(user.first_name or "")
+    theme = theme or user_theme(uid)
+    daily, _bonus = credits_info(uid)
+    total = window_total(uid)
+    return USER_WELCOME.format(name=name, daily=daily, total=total, bar=bar(daily, total),
+                               sub=sub_line(uid), reset=reset_in_text(uid), greet=greeting(),
+                               icon=theme["welcome"], theme=theme["name"], sep=SEP)
+
+
 async def cmd_start(message: Message):
     upsert_user(message.from_user)
     name = esc(message.from_user.first_name or "")
@@ -2026,11 +2038,7 @@ async def cmd_start(message: Message):
     else:
         theme = rotate_theme(message.from_user.id)
         uid = message.from_user.id
-        daily, _bonus = credits_info(uid)
-        total = window_total(uid)
-        welcome = USER_WELCOME.format(name=name, daily=daily, total=total, bar=bar(daily, total),
-                                      sub=sub_line(uid), reset=reset_in_text(uid), greet=greeting(),
-                                      icon=theme["welcome"], theme=theme["name"], sep=SEP)
+        welcome = user_welcome_text(message.from_user, theme)
         banner = await user_banner(message.bot, message.from_user)
         private = message.chat.type == "private"
         old = db_run("SELECT menu_msg FROM users WHERE id=?", (uid,), "one") if private else None
@@ -2531,6 +2539,12 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
                 pass
         else:
             await cb.answer("قبلاً ثبت شده 🙂")
+        return
+
+    # «بازگشت» توی بخش‌های کاربر عادی: برگرده به منوی خودش
+    if action == "home" and not is_admin(cb.from_user.id):
+        await cb.answer()
+        await edit_screen(cb, user_welcome_text(cb.from_user), user_home_kb())
         return
 
     # ----- از این به بعد فقط سازنده -----
