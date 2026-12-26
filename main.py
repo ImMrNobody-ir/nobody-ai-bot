@@ -2062,8 +2062,17 @@ def user_welcome_text(user, theme=None) -> str:
 async def cmd_start(message: Message):
     upsert_user(message.from_user)
     name = esc(message.from_user.first_name or "")
+    log.info("start: user=%s admin=%s chat=%s", message.from_user.id,
+             is_admin(message.from_user.id), message.chat.type)
     if is_admin(message.from_user.id):
-        await send_screen(message, f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}", admin_kb())
+        admin_text = f"سلام سازنده‌ی عزیزم 🥰 خوش برگشتی {name}!\n\n{ADMIN_HOME}"
+        try:
+            await send_screen(message, admin_text, admin_kb())
+        except Exception:
+            # اگه بنر نشد، متن بدون بنر فرستاده می‌شه و خطا توی لاگ می‌ره
+            log.exception("admin start banner failed, sending text")
+            await message.answer(admin_text, reply_markup=admin_kb())
+        log.info("start: admin menu sent to %s", message.from_user.id)
     else:
         theme = rotate_theme(message.from_user.id)
         uid = message.from_user.id
