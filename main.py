@@ -2072,10 +2072,17 @@ async def cmd_start(message: Message):
         banner = await user_banner(message.bot, message.from_user)
         private = message.chat.type == "private"
         old = db_run("SELECT menu_msg FROM users WHERE id=?", (uid,), "one") if private else None
-        if banner is None:
+        sent = None
+        if banner is not None:
+            try:
+                sent = await message.answer_photo(photo=banner, caption=welcome, reply_markup=user_home_kb())
+            except Exception:
+                # اگه ارسال با بنر شکست خورد، منو بدون بنر فرستاده می‌شه و خطا توی لاگ ثبت می‌شه
+                log.exception("start banner send failed, falling back to text menu")
+        if sent is None:
             sent = await message.answer(welcome, reply_markup=user_home_kb())
-        else:
-            sent = await message.answer_photo(photo=banner, caption=welcome, reply_markup=user_home_kb())
+        log.info("start menu sent to %s (msg %s, buttons=%s)", uid, sent.message_id,
+                 bool(sent.reply_markup and sent.reply_markup.inline_keyboard))
         if private:
             # منوی جدید ثبت می‌شه و قدیمی بعد از ارسال جدید پاک می‌شه تا اگه ارسال شکست خورد، منو از دست نره
             db_exec("UPDATE users SET menu_msg=? WHERE id=?", (sent.message_id, uid))
