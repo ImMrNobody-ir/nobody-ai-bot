@@ -29,6 +29,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from PIL import features
 from aiogram.types import (
+    WebAppInfo,
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
@@ -87,6 +88,7 @@ AI_MODEL = os.getenv(
     "AI_MODEL",
     "deepseek-v4.1-flash-1017,claude-haiku-5.5,gpt-6.2-astra,gpt-6-luna,grok-4.7,glm-5.3-flash",
 )
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()  # آدرس https مینی‌اپ (مثلاً GitHub Pages)
 BANNER = os.getenv("BANNER", "banner.png")  # مسیر فایل یا لینک عکس
 # فونت فارسی برای نوشتن اسم روی بنر (مثلاً Vazirmatn). اگه نباشه، فونت پیش‌فرض (فقط لاتین) استفاده می‌شه
 BANNER_FONT = os.getenv("BANNER_FONT", str(Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Bold.ttf"))
@@ -1857,7 +1859,7 @@ def back_kb():
 
 
 def user_home_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[[
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
         btn("🎟 توکن‌هام", "credits", "primary"),
         btn("👤 پروفایلم", "profile"),
     ], [
@@ -1870,6 +1872,10 @@ def user_home_kb():
         btn("❓ راهنما", "help"),
         btn("✨ گفتگوی تازه", "reset"),
     ]])
+    if MINI_APP_URL:
+        kb.inline_keyboard.insert(0, [InlineKeyboardButton(
+            text="🎨 مینی‌اپ nobody", web_app=WebAppInfo(url=MINI_APP_URL))])
+    return kb
 
 
 def users_kb(rows, page, total):
