@@ -105,8 +105,16 @@ def set_banned(uid, value):
     db_run("UPDATE users SET is_banned=? WHERE id=?", (value, uid))
 
 
-async def do_broadcast(bot: Bot, text: str):
-    rows = db_run("SELECT id FROM users WHERE is_banned=0", fetch="all")
+async def do_broadcast(bot: Bot, text: str, target: str = "all"):
+    """target: all = همه، subs = فقط اشتراکی‌های فعال، active = فعال در ۷ روز اخیر."""
+    if target == "subs":
+        now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        rows = db_run("SELECT id FROM users WHERE is_banned=0 AND sub_until > ?", (now_s,), fetch="all")
+    elif target == "active":
+        rows = db_run("SELECT id FROM users WHERE is_banned=0 AND last_seen >= datetime('now','-7 days')",
+                      fetch="all")
+    else:
+        rows = db_run("SELECT id FROM users WHERE is_banned=0", fetch="all")
     ok = fail = 0
     for r in rows:
         try:
