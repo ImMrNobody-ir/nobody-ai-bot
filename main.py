@@ -165,18 +165,14 @@ ADMIN_HOME = (
     "هر کدوم رو بزنی همون‌جا باز می‌شه 👇"
 )
 USER_WELCOME = (
-    "{icon} <b>{greet}، {name}!</b>\n"
+    "{icon} <b>{greet}، {name}</b> {icon}\n"
+    "<i>دستیار هوش‌مصنوعی تو، با همه‌ی ابزارها</i>\n"
     "{sep}\n"
-    "🤍 <b>nobody</b> · دستیار هوش‌مصنوعی تو\n\n"
-    "<b>هر کاری که بخوای:</b>\n"
-    "▸ 🧠 هر سوالی با هوش مصنوعی\n"
-    "▸ 🖼 تحلیل عکس و بهتر کردنش با /enhance\n"
-    "▸ 📄 خلاصه‌ی PDF و فایل متنی\n"
-    "▸ 🎨 ساخت عکس با /image\n"
-    "▸ 🌐 ترجمه‌ی هر پیام با /translate\n"
-    "▸ 🧑‍🏫 معلم خصوصی با /quiz\n"
-    "▸ 🧮 ماشین‌حساب فوری و رایگان\n"
-    "▸ ⏰ یادآوری، یادداشت و آب‌وهوا\n\n"
+    "<blockquote>✦ <b>گفتگو</b>: هر سوالی، با هوش مصنوعی\n"
+    "✦ <b>تصویر</b>: تحلیل عکس، بهتر کردنش با /enhance، ساخت با /image\n"
+    "✦ <b>فایل</b>: خلاصه‌ی PDF و متن، تبدیل عکس به PDF\n"
+    "✦ <b>ابزار</b>: ترجمه با /translate، معلم با /quiz، ماشین‌حساب\n"
+    "✦ <b>روزمره</b>: یادآوری، یادداشت، آب‌وهوا، نرخ ارز و طلا</blockquote>\n"
     "{sep}\n"
     "🎟 <b>{daily}</b> از {total} توکن  {bar}\n"
     "{sub}\n"
@@ -1472,7 +1468,8 @@ async def user_banner(bot: Bot, user):
         name = (user.first_name or "دوست")[:18]
         draw = ImageDraw.Draw(canvas)
         draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
-        _draw_heading(draw, (110, 285), f"سلام {name}", f"Hi {name}", 66, (196, 181, 253, 255))
+        _draw_heading(draw, (110, 285), f"سلام {name}", f"Hi {name}", 66, (196, 181, 253, 255),
+                      max_w=640)
         draw.text((110, 380), _t(f"{daily} از {window_total(user.id)} توکن",
                                  f"{daily} of {window_total(user.id)} tokens today"), font=_font(40),
                   fill=(255, 255, 255, 235))
@@ -1500,9 +1497,13 @@ TOKENS_BG = _asset_path("TOKENS_CARD_BG", "assets/card_tokens.png")
 HELP_BG = _asset_path("HELP_CARD_BG", "assets/card_help.png")
 WEATHER_BG = _asset_path("WEATHER_CARD_BG", "assets/card_weather.png")
 SUB_BG = _asset_path("SUB_CARD_BG", "assets/card_subscription.png")
-def _draw_heading(d, xy, fa_text: str, en_text: str, size: int, fill):
-    """عنوان کارت با فونت وزیرمتن و شکل‌دهی فارسی (همون مسیر بقیه‌ی متن‌های کارت)."""
-    d.text(xy, _t(fa_text, en_text), font=_font(size), fill=fill)
+def _draw_heading(d, xy, fa_text: str, en_text: str, size: int, fill, max_w: int | None = None):
+    """عنوان کارت با فونت وزیرمتن و شکل‌دهی فارسی. اگه max_w داده بشه، فونت اونقدر کوچیک می‌شه که جا بشه."""
+    text = _t(fa_text, en_text)
+    if max_w:
+        while size > 28 and d.textbbox((0, 0), text, font=_font(size))[2] > max_w:
+            size -= 4
+    d.text(xy, text, font=_font(size), fill=fill)
 
 
 # مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
@@ -1863,11 +1864,11 @@ def user_home_kb():
         btn("⭐ اشتراک", "buy", "success"),
         btn("💡 نمونه سؤال", "examples"),
     ], [
-        btn("💱 نرخ ارز و طلا", "prices"),
-        btn("🖼 عکس به PDF", "pdf"),
+        btn("💱 بازار امروز", "prices"),
+        btn("📑 عکس به PDF", "pdf"),
     ], [
         btn("❓ راهنما", "help"),
-        btn("🔄 ریست گفتگو", "reset"),
+        btn("✨ گفتگوی تازه", "reset"),
     ]])
 
 
