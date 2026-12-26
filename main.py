@@ -167,7 +167,7 @@ ADMIN_HOME = (
 USER_WELCOME = (
     "{icon} <b>{greet}، {name}!</b>\n"
     "{sep}\n"
-    "من <b>nobody</b>ام؛ دستیار هوش‌مصنوعی تو 🤍\n\n"
+    "🤍 <b>nobody</b> · دستیار هوش‌مصنوعی تو\n\n"
     "<b>هر کاری که بخوای:</b>\n"
     "▸ 🧠 هر سوالی با هوش مصنوعی\n"
     "▸ 🖼 تحلیل عکس و بهتر کردنش با /enhance\n"
@@ -2016,11 +2016,11 @@ async def start_intro(message: Message):
     try:
         msg = await message.answer("▫️")
         for frame in ("<b>nob</b>▌", "<b>nobody</b>▌"):
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.15)
             await msg.edit_text(frame)
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.15)
         await msg.edit_text("✨ <i>خوش اومدی…</i>")
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.2)
     except Exception:
         log.debug("start intro skipped", exc_info=True)
     finally:
