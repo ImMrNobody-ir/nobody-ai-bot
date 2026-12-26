@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="color-scheme" content="dark">
+<title>nobody</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#0a0b08;--panel:#101209;--line:#252a1c;--line-hi:#3a4228;--text:#d9ddcf;--muted:#7d8570;
+    --acc:#c6ff3d;--acc-dim:rgba(198,255,61,.12);
+    --mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+    --top:var(--tg-content-safe-area-inset-top,0px);
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{min-height:100%;background:var(--bg)}
+  body{
+    color:var(--text);font-family:"Vazirmatn",system-ui,sans-serif;font-size:14px;line-height:1.7;
+    padding:calc(14px + var(--top)) 14px 40px;overflow-x:hidden;-webkit-font-smoothing:antialiased;
+    background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);
+    background-size:32px 32px;background-position:center top;background-attachment:fixed;
+  }
+  body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse at 50% 20%,rgba(10,11,8,.2),var(--bg) 75%)}
+  body::after{content:"";position:fixed;inset:0;z-index:50;pointer-events:none;opacity:.5;background:repeating-linear-gradient(0deg,rgba(0,0,0,.18) 0 1px,transparent 1px 3px)}
+  .mono{font-family:var(--mono);direction:ltr;unicode-bidi:isolate}
+  .wrap{max-width:480px;margin:0 auto;display:grid;gap:16px}
+  .in{opacity:0;transform:translateY(10px);animation:in .5s steps(6) forwards;animation-delay:calc(var(--i,0)*70ms)}
+  @keyframes in{to{opacity:1;transform:none}}
+  .topbar{display:flex;align-items:center;justify-content:space-between;padding-bottom:10px;border-bottom:1px solid var(--line)}
+  .prompt{font-family:var(--mono);direction:ltr;font-size:13px;color:var(--text)}
+  .prompt b{color:var(--acc);font-weight:700}
+  .cursor{display:inline-block;width:8px;height:15px;background:var(--acc);vertical-align:-2px;margin-left:3px;animation:blink 1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .status{font-family:var(--mono);font-size:11px;color:var(--acc);display:flex;align-items:center;gap:6px;direction:ltr}
+  .status::before{content:"";width:6px;height:6px;background:var(--acc);box-shadow:0 0 8px var(--acc);animation:blink 1.6s steps(1) infinite}
+  .panel{position:relative;background:linear-gradient(180deg,rgba(255,255,255,.02),transparent),var(--panel);border:1px solid var(--line);padding:16px}
+  .panel::before,.panel::after{content:"";position:absolute;width:12px;height:12px;border:2px solid var(--acc);pointer-events:none}
+  .panel::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+  .panel::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+  .label{font-family:var(--mono);direction:ltr;font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase}
+  .label em{color:var(--acc);font-style:normal}
+  .hero{height:250px;padding:0;overflow:hidden;touch-action:pan-y;cursor:grab}
+  .hero canvas{position:absolute;inset:0;width:100%;height:100%}
+  .hud{position:absolute;font-family:var(--mono);direction:ltr;font-size:10px;line-height:1.5;color:var(--muted);pointer-events:none}
+  .hud b{color:var(--acc);font-weight:500}
+  .hud.tl{top:10px;left:14px}.hud.tr{top:10px;right:14px;text-align:right}
+  .hud.bl{bottom:10px;left:14px}.hud.br{bottom:10px;right:14px;text-align:right}
+  .boot{font-family:var(--mono);direction:ltr;font-size:12px;color:var(--muted);min-height:60px;white-space:pre-wrap}
+  .boot .ok{color:var(--acc)}
+  .hello h1{font-size:30px;font-weight:800;line-height:1.35;margin-top:2px}
+  .hello h1 span{color:var(--acc)}
+  .hello p{color:var(--muted);font-size:13px;margin-top:2px}
+  .tok-head{display:flex;justify-content:space-between;align-items:center}
+  .tag{font-family:var(--mono);font-size:10px;color:var(--bg);background:var(--acc);padding:1px 7px;direction:ltr}
+  .tok-body{margin:10px 0 14px;color:var(--text)}
+  .blocks{display:grid;grid-template-columns:repeat(20,1fr);gap:3px;direction:ltr}
+  .blocks i{height:14px;background:var(--line);transition:background .12s,box-shadow .12s}
+  .blocks i.on{background:var(--acc);box-shadow:0 0 6px rgba(198,255,61,.5)}
+  .tok-foot{display:flex;justify-content:space-between;margin-top:8px}
+  .cta{position:relative;display:flex;align-items:center;justify-content:space-between;text-decoration:none;background:var(--acc);color:#0a0b08;font-weight:800;font-size:16px;padding:16px 18px;overflow:hidden;
+    clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));transition:transform .1s}
+  .cta .mono{font-size:12px;font-weight:700;opacity:.7}
+  .cta:active{transform:translateY(2px)}
+  .cta:hover{animation:glitch .35s steps(2) 1}
+  @keyframes glitch{25%{transform:translate(-2px,1px)}50%{transform:translate(2px,-1px)}75%{transform:translate(-1px,0)}}
+  .quick{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .quick a{display:flex;flex-direction:column;align-items:center;gap:8px;text-decoration:none;color:var(--text);font-size:12px;font-weight:600;padding:14px 6px;border:1px solid var(--line);background:var(--panel);transition:border-color .15s,color .15s,background .15s}
+  .quick a:active,.quick a:hover{border-color:var(--acc);color:var(--acc);background:var(--acc-dim)}
+  .ico{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:square;stroke-linejoin:miter}
+  .sec-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
+  .sec-head h3{font-size:16px;font-weight:800}
+  .tools{display:grid;border:1px solid var(--line);background:var(--panel)}
+  .tool{position:relative;display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--text);padding:11px 14px;border-bottom:1px solid var(--line);transition:background .15s,transform .15s;transform-style:preserve-3d}
+  .tool:last-child{border-bottom:0}
+  .tool::before{content:"";position:absolute;right:0;top:0;bottom:0;width:2px;background:var(--acc);transform:scaleY(0);transition:transform .2s}
+  .tool.hot{background:var(--acc-dim)}
+  .tool.hot::before{transform:scaleY(1)}
+  .tool .ti{flex:0 0 38px;height:38px;display:grid;place-items:center;border:1px solid var(--line-hi);color:var(--acc);background:var(--bg);transition:transform .2s}
+  .tool.hot .ti{transform:translateZ(20px) scale(1.06);border-color:var(--acc)}
+  .tool .text{flex:1;min-width:0}
+  .tool .title{font-weight:600;font-size:14px;display:block;line-height:1.4}
+  .tool .desc{font-size:11.5px;color:var(--muted);display:block}
+  .tool code{font-family:var(--mono);direction:ltr;font-size:11px;color:var(--acc);border:1px solid var(--line-hi);padding:2px 7px;min-width:64px;text-align:center}
+  .num{font-family:var(--mono);font-size:10px;color:var(--muted);direction:ltr;width:18px}
+  .footer{text-align:center;font-family:var(--mono);direction:ltr;font-size:11px;color:var(--muted);padding-top:6px}
+  .footer b{color:var(--acc);font-weight:500}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.in{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16"/><circle cx="9" cy="10" r="2"/><path d="M3 18l6-5 4 3 3-3 5 4"/></symbol>
+    <symbol id="i-enh" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2 2M16 16l2 2M18 6l-2 2M8 16l-2 2"/></symbol>
+    <symbol id="i-tr" viewBox="0 0 24 24"><path d="M4 5h9M8 3v2M6 5c1 4 3 6 6 8M12 5c-1 4-3 6-7 8M14 21l4-10 4 10M15.5 18h5"/></symbol>
+    <symbol id="i-quiz" viewBox="0 0 24 24"><path d="M3 9l9-5 9 5-9 5zM7 12v4c2 2 8 2 10 0v-4"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24"><rect x="4" y="7" width="12" height="14"/><path d="M8 7V3h12v14h-4"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 17l5-5 4 3 8-9M15 6h5v5"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M7 18a4 4 0 010-8 5 5 0 019.5 1A3.5 3.5 0 0117 18z"/></symbol>
+    <symbol id="i-tok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M9 12h6M12 9v6"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></symbol>
+  </defs>
+</svg>
+
+<main class="wrap">
+  <div class="topbar in" style="--i:0">
+    <div class="prompt"><b>nobody</b>@bot:~$<span class="cursor"></span></div>
+    <div class="status">ONLINE</div>
+  </div>
+
+  <section class="panel hero in" style="--i:1" id="hero">
+    <canvas id="mesh"></canvas>
+    <div class="hud tl">NODE <b>#0x4E4F</b><br>MESH icosa.v1</div>
+    <div class="hud tr">V <b>12</b> · E <b>30</b><br>FPS <b id="hf">--</b></div>
+    <div class="hud bl">ROT <b id="hr">000°/000°</b></div>
+    <div class="hud br">drag to rotate</div>
+  </section>
+
+  <section class="hello in" style="--i:2">
+    <div class="boot" id="boot"></div>
+    <h1 id="hello">سلام <span id="uname">دوست من</span></h1>
+    <p>دستیار هوش‌مصنوعی تو، با همه‌ی ابزارها</p>
+  </section>
+
+  <section class="panel in" style="--i:3">
+    <div class="tok-head">
+      <span class="label">// <em>توکن</em> امروز</span>
+      <span class="tag">LIVE</span>
+    </div>
+    <p class="tok-body">هر سوال، عکس و ساخت تصویر از توکن‌هات کم می‌کنه. اشتراک، سقف رو بالا می‌بره.</p>
+    <div class="blocks" id="blocks"></div>
+    <div class="tok-foot label"><span>در ربات ببین</span><span id="pct">0%</span></div>
+  </section>
+
+  <a class="cta in" style="--i:4" href="#" data-open="BOT">
+    <span>شروع گفتگو</span><span class="mono">$ ./chat --start</span>
+  </a>
+
+  <nav class="quick in" style="--i:5">
+    <a href="#" data-open="BOT"><svg class="ico"><use href="#i-tok"/></svg>توکن‌ها</a>
+    <a href="#" data-open="BOT_BUY"><svg class="ico"><use href="#i-star"/></svg>اشتراک</a>
+    <a href="#" data-open="BOT"><svg class="ico"><use href="#i-user"/></svg>پروفایل</a>
+  </nav>
+
+  <section class="in" style="--i:6">
+    <div class="sec-head">
+      <h3>ابزارها</h3>
+      <span class="label">هر کدوم یه <em>دستور</em></span>
+    </div>
+    <div class="tools" id="tools"></div>
+  </section>
+
+  <p class="footer in" style="--i:7">built by <b>nobody</b> · v1.0</p>
+</main>
+
+<script>
+  // اسم کاربری ربات (بدون @). اگه عوض شد، اینجا رو به‌روز کن.
+  const BOT_USERNAME = "AgentNobody_Bot";
+  const LINKS = {
+    BOT: "https://t.me/" + BOT_USERNAME,
+    BOT_BUY: "https://t.me/" + BOT_USERNAME,
+  };
+
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+  const haptic = (t) => { try { tg.HapticFeedback.impactOccurred(t || "light"); } catch (e) {} };
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  let userName = "دوست من";
+  try {
+    const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
+    if (u && u.first_name) userName = u.first_name;
+  } catch (e) {}
+
+  const TOOLS = [
+    ["chat","گفتگو","هر سوالی با هوش مصنوعی","chat","i-chat"],
+    ["image","ساخت عکس","از توضیح خودت تصویر بساز","/image","i-image"],
+    ["enhance","بهتر کردن عکس","کیفیت و وضوح عکس رو بالا ببر","/enhance","i-enh"],
+    ["translate","ترجمه","روی هر پیام ریپلای بزن","/translate","i-tr"],
+    ["quiz","معلم خصوصی","تست و تمرین با بازخورد","/quiz","i-quiz"],
+    ["file","خلاصه‌ی فایل","PDF یا متن بفرست","file","i-file"],
+    ["pdf","عکس به PDF","چند عکس رو یک فایل کن","/pdf","i-pdf"],
+    ["prices","بازار امروز","دلار، یورو و طلا","/prices","i-chart"],
+    ["weather","آب‌وهوا","وضعیت هوای هر شهر","/weather","i-sun"],
+  ];
+  const toolsEl = document.getElementById("tools");
+  TOOLS.forEach(function (t, i) {
+    const a = document.createElement("a");
+    a.className = "tool"; a.href = "#"; a.dataset.open = "BOT";
+    a.innerHTML =
+      '<span class="num">' + String(i + 1).padStart(2, "0") + '</span>' +
+      '<span class="ti"><svg class="ico"><use href="#' + t[4] + '"/></svg></span>' +
+      '<span class="text"><span class="title"></span><span class="desc"></span></span><code></code>';
+    a.querySelector(".title").textContent = t[1];
+    a.querySelector(".desc").textContent = t[2];
+    a.querySelector("code").textContent = t[3];
+    toolsEl.appendChild(a);
+  });
+
+  const GL = "01<>/\\{}[]#$%&*+=?";
+  function scramble(el, finalText, dur) {
+    if (reduce) { el.textContent = finalText; return; }
+    const start = performance.now();
+    (function step(now) {
+      const p = Math.min(1, (now - start) / dur);
+      let out = "";
+      for (let i = 0; i < finalText.length; i++) {
+        out += (i < finalText.length * p || finalText[i] === " ") ? finalText[i] : GL[(Math.random() * GL.length) | 0];
+      }
+      el.textContent = out;
+      if (p < 1) requestAnimationFrame(step);
+    })(start);
+  }
+  function tiltEl(el, e) {
+    if (reduce) return;
+    const r = el.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width - .5), y = ((e.clientY - r.top) / r.height - .5);
+    el.style.transform = "perspective(600px) rotateX(" + (-y * 4) + "deg) rotateY(" + (x * 4) + "deg)";
+  }
+  document.querySelectorAll(".tool").forEach(function (el) {
+    const code = el.querySelector("code"), txt = code.textContent;
+    const on = function (e) { el.classList.add("hot"); scramble(code, txt, 350); if (e) tiltEl(el, e); };
+    const off = function () { el.classList.remove("hot"); el.style.transform = ""; code.textContent = txt; };
+    el.addEventListener("pointerenter", on);
+    el.addEventListener("pointermove", function (e) { tiltEl(el, e); });
+    el.addEventListener("pointerdown", function (e) { on(e); haptic("light"); });
+    el.addEventListener("pointerleave", off);
+    el.addEventListener("pointerup", function () { setTimeout(off, 150); });
+  });
+
+  document.querySelectorAll("[data-open]").forEach(function (el) {
+    el.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      haptic("medium");
+      const url = LINKS[el.dataset.open];
+      if (!url) return;
+      setTimeout(function () {
+        try { if (tg && tg.openTelegramLink) { tg.openTelegramLink(url); return; } } catch (e) {}
+        window.open(url, "_blank", "noopener");
+      }, 90);
+    });
+  });
+
+  (function () {
+    const box = document.getElementById("blocks"), pct = document.getElementById("pct");
+    const N = 20, cells = [];
+    for (let i = 0; i < N; i++) { const b = document.createElement("i"); box.appendChild(b); cells.push(b); }
+    let k = 0;
+    const tick = setInterval(function () {
+      if (k < N) { cells[k].classList.add("on"); k++; pct.textContent = Math.round(k / N * 100) + "%"; }
+      else clearInterval(tick);
+    }, reduce ? 0 : 55);
+  })();
+
+  (function () {
+    const el = document.getElementById("boot"), name = document.getElementById("uname");
+    const lines = [
+      '> init session ........ <span class="ok">ok</span>',
+      '> load tools [9] ...... <span class="ok">ok</span>',
+      '> auth user ........... <span class="ok">ok</span>'
+    ];
+    let i = 0;
+    function next() {
+      if (i >= lines.length) { scramble(name, userName, 600); return; }
+      el.innerHTML += (i ? "\n" : "") + lines[i++];
+      setTimeout(next, reduce ? 0 : 260);
+    }
+    name.textContent = "";
+    setTimeout(next, 500);
+  })();
+
+  (function () {
+    const hero = document.getElementById("hero");
+    const c = document.getElementById("mesh"), g = c.getContext("2d");
+    const hr = document.getElementById("hr"), hf = document.getElementById("hf");
+    let W, H, DPR = Math.min(devicePixelRatio || 1, 2);
+    function resize() {
+      const r = hero.getBoundingClientRect();
+      W = r.width; H = r.height;
+      c.width = W * DPR; c.height = H * DPR; g.setTransform(DPR, 0, 0, DPR, 0, 0);
+    }
+    resize(); addEventListener("resize", resize);
+
+    const t = (1 + Math.sqrt(5)) / 2;
+    const V = [[-1,t,0],[1,t,0],[-1,-t,0],[1,-t,0],[0,-1,t],[0,1,t],[0,-1,-t],[0,1,-t],[t,0,-1],[t,0,1],[-t,0,-1],[-t,0,1]]
+      .map(function (v) { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; });
+    const E = [];
+    for (let i = 0; i < V.length; i++) for (let j = i + 1; j < V.length; j++) {
+      const d = Math.hypot(V[i][0]-V[j][0], V[i][1]-V[j][1], V[i][2]-V[j][2]);
+      if (d < 1.1) E.push([i, j]);
+    }
+    const OUT = [];
+    for (let i = 0; i < 48; i++) OUT.push(i / 48 * Math.PI * 2);
+
+    let ax = -.5, ay = 0, vx = 0, vy = .008, drag = false, lx = 0, ly = 0, px = 0, py = 0, tx = 0, ty = 0;
+    hero.addEventListener("pointerdown", function (e) { drag = true; lx = e.clientX; ly = e.clientY; haptic("soft"); hero.style.cursor = "grabbing"; });
+    addEventListener("pointerup", function () { drag = false; hero.style.cursor = "grab"; });
+    addEventListener("pointermove", function (e) {
+      if (drag) { vy = (e.clientX - lx) * .0045; vx = (e.clientY - ly) * .0045; lx = e.clientX; ly = e.clientY; }
+      const r = hero.getBoundingClientRect();
+      tx = ((e.clientX - r.left) / r.width - .5); ty = ((e.clientY - r.top) / r.height - .5);
+    });
+    addEventListener("deviceorientation", function (e) {
+      if (e.gamma == null) return;
+      tx = Math.max(-.5, Math.min(.5, e.gamma / 60)); ty = Math.max(-.5, Math.min(.5, (e.beta - 45) / 60));
+    });
+
+    function rot(v, a, b) {
+      const x = v[0], y = v[1], z = v[2];
+      const c1 = Math.cos(b), s1 = Math.sin(b);
+      const x1 = x * c1 + z * s1, z1 = -x * s1 + z * c1;
+      const c2 = Math.cos(a), s2 = Math.sin(a);
+      return [x1, y * c2 - z1 * s2, y * s2 + z1 * c2];
+    }
+    function proj(v, R) {
+      const f = 3.2, k = f / (f - v[2]);
+      return [W / 2 + v[0] * R * k + px * 18, H / 2 + v[1] * R * k + py * 18, k, v[2]];
+    }
+
+    let last = performance.now(), acc = 0, frames = 0, tt = 0;
+    function frame(now) {
+      const dt = now - last; last = now; acc += dt; frames++; tt += dt / 1000;
+      if (acc > 500) { hf.textContent = Math.round(frames * 1000 / acc); acc = 0; frames = 0; }
+      px += (tx - px) * .06; py += (ty - py) * .06;
+      if (!reduce) { ay += vy; ax += vx; vy += (.008 - vy) * .03; vx *= .93; }
+      const R = Math.min(W, H) * .30;
+      g.clearRect(0, 0, W, H);
+
+      g.strokeStyle = "rgba(198,255,61,.10)"; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.stroke();
+
+      [0, 1].forEach(function (ri) {
+        g.beginPath();
+        OUT.forEach(function (a, i) {
+          const v = ri ? [0, Math.cos(a), Math.sin(a)] : [Math.cos(a), 0, Math.sin(a)];
+          const r = rot([v[0] * 1.5, v[1] * 1.5, v[2] * 1.5], ax * .6, ay * .6 + tt * .3 * (ri ? -1 : 1));
+          const p = proj(r, R);
+          if (i) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]);
+        });
+        g.closePath(); g.strokeStyle = "rgba(198,255,61,.16)"; g.setLineDash([3, 5]); g.stroke(); g.setLineDash([]);
+      });
+
+      const P = V.map(function (v) { return proj(rot(v, ax, ay), R); });
+      E.forEach(function (e) {
+        const a = P[e[0]], b = P[e[1]], d = (a[3] + b[3]) / 2;
+        g.strokeStyle = "rgba(198,255,61," + (.18 + (d + 1) / 2 * .6).toFixed(3) + ")"; g.lineWidth = d > 0 ? 1.4 : 1;
+        g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+      });
+      P.forEach(function (p, i) {
+        const al = .35 + (p[3] + 1) / 2 * .65, s = 2 + p[2] * 1.2;
+        g.fillStyle = "rgba(198,255,61," + al.toFixed(3) + ")";
+        g.fillRect(p[0] - s / 2, p[1] - s / 2, s, s);
+        if (p[3] > .55) {
+          g.strokeStyle = "rgba(198,255,61,.7)"; g.lineWidth = 1;
+          g.strokeRect(p[0] - 6, p[1] - 6, 12, 12);
+          g.fillStyle = "rgba(217,221,207,.8)"; g.font = "9px JetBrains Mono, monospace";
+          g.fillText("v" + String(i).padStart(2, "0"), p[0] + 10, p[1] - 8);
+        }
+      });
+      const deg = function (r) { return String(((Math.round(r * 180 / Math.PI) % 360) + 360) % 360).padStart(3, "0"); };
+      hr.textContent = deg(ax) + "°/" + deg(ay) + "°";
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  })();
+</script>
+</body>
+</html>
