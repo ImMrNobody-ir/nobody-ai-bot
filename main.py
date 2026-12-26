@@ -342,6 +342,7 @@ class Admin(StatesGroup):
     prompt = State()
     model = State()
     gift = State()
+    limit = State()
 
 
 router = Router()
@@ -423,6 +424,14 @@ def get_setting(key, default):
     else:
         val = hit[0]
     return val if val is not None else default
+
+
+def cfg(key, default):
+    """محدودیت‌ها: اول از پنل سازنده (settings) خونده می‌شه، اگه نبود از پیش‌فرض."""
+    try:
+        return int(get_setting("lim_" + key, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def set_setting(key, value):
@@ -606,12 +615,12 @@ def sub_active(uid) -> bool:
 
 def window_total(uid) -> int:
     """چند توکن در هر پنجره داره؛ اشتراکی‌ها بیشتر."""
-    return SUB_CREDITS_PER_WINDOW if sub_active(uid) else DAILY_CREDITS
+    return cfg('sub_credits', SUB_CREDITS_PER_WINDOW) if sub_active(uid) else cfg('daily_credits', DAILY_CREDITS)
 
 
 def image_limit(uid) -> int:
     """سقف عکس در هفته."""
-    return SUB_IMAGE_WEEKLY_LIMIT if sub_active(uid) else IMAGE_WEEKLY_LIMIT
+    return cfg('sub_image_weekly', SUB_IMAGE_WEEKLY_LIMIT) if sub_active(uid) else cfg('image_weekly', IMAGE_WEEKLY_LIMIT)
 
 
 def sub_line(uid) -> str:
@@ -635,7 +644,7 @@ def activate_subscription(uid, days: int) -> datetime:
         until = now + timedelta(days=days)
         db_exec(
             "UPDATE users SET sub_until=?, daily_left=?, credits_day=? WHERE id=?",
-            (until.strftime(_WINDOW_FMT), SUB_CREDITS_PER_WINDOW, now.strftime(_WINDOW_FMT), uid),
+            (until.strftime(_WINDOW_FMT), cfg('sub_credits', SUB_CREDITS_PER_WINDOW), now.strftime(_WINDOW_FMT), uid),
         )
     return until
 
@@ -798,7 +807,7 @@ def image_info_body(uid) -> str:
     left = max(image_limit(uid) - images_used_week(uid), 0)
     return (
         "ساخت عکس با توضیحت:\n<code>/image یه گربه‌ی فضانورد روی ماه</code>\n\n"
-        f"💎 هزینه: <b>{IMAGE_TOKEN_COST}</b> توکن\n"
+        f"💎 هزینه: <b>{cfg('image_cost', IMAGE_TOKEN_COST)}</b> توکن\n"
         f"📅 سقف: <b>{image_limit(uid)}</b> عکس در هفته\n"
         f"✅ این هفته مونده: <b>{left}</b>"
     )
@@ -845,7 +854,7 @@ def credits_text(uid):
         f"{bar(daily, total)}\n"
         f"این دوره <b>{daily}</b> از {total} توکن\n"
         f"🎁 هدیه: <b>{bonus}</b>\n"
-        f"🎨 عکس این هفته: <b>{left}</b> از {limit} (هر عکس {IMAGE_TOKEN_COST} توکن)\n"
+        f"🎨 عکس این هفته: <b>{left}</b> از {limit} (هر عکس {cfg('image_cost', IMAGE_TOKEN_COST)} توکن)\n"
         f"{sub_line(uid)}\n\n"
         f"⏳ شارژ بعدی: {reset_in_text(uid)}\n\n"
         f"<blockquote>هر پیام هوش مصنوعی یک توکن می‌خوره. هر {CREDIT_WINDOW_HOURS} ساعت {total} توکن شارژ می‌شه.</blockquote>"
@@ -1813,13 +1822,44 @@ def feedback_kb(fid):
     ]])
 
 
+LIMIT_KEYS = {
+    "daily_credits": ("توکن کاربر عادی", DAILY_CREDITS),
+    "sub_credits": ("توکن کاربر اشتراکی", SUB_CREDITS_PER_WINDOW),
+    "image_weekly": ("عکس هفتگی (عادی)", IMAGE_WEEKLY_LIMIT),
+    "sub_image_weekly": ("عکس هفتگی (اشتراکی)", SUB_IMAGE_WEEKLY_LIMIT),
+    "image_cost": ("هزینه‌ی هر عکس (توکن)", IMAGE_TOKEN_COST),
+}
+
+
+def limits_text():
+    lines = [f"• {label}: <b>{cfg(k, d)}</b>" for k, (label, d) in LIMIT_KEYS.items()]
+    return ("⚙️ <b>محدودیت‌ها</b>\n\n"
+            "یکی رو بزن و عدد جدید رو بفرست. توکن‌ها با پنجره‌ی بعدی هر کاربر اعمال میشن.\n\n"
+            + "\n".join(lines))
+
+
+def limits_kb():
+    rows = [[btn(f"{label}: {cfg(k, d)}", f"lim:{k}")] for k, (label, d) in LIMIT_KEYS.items()]
+    rows.append([btn("🔙 بازگشت", "home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def bc_target_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🌍 همه‌ی کاربرها", "bcto:all")],
+        [btn("⭐ فقط اشتراکی‌ها", "bcto:subs")],
+        [btn("🕒 فعال در ۷ روز اخیر", "bcto:active")],
+        [btn("❌ انصراف", "bc:no")],
+    ])
+
+
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("👥 کاربران", "users:0", "primary"), btn("📊 آمار", "stats")],
         [btn("📢 پیام همگانی", "broadcast"), btn("📤 خروجی CSV", "csv")],
         [btn("✏️ پرامپت", "prompt"), btn("🧠 تغییر مدل", "model")],
         [btn("🔌 انتخاب API", "api"), btn("💾 بک‌آپ الان", "backup")],
-        [btn("🎛 امکانات و روشن/خاموش", "features")],
+        [btn("⚙️ محدودیت‌ها", "limits"), btn("🎛 امکانات و روشن/خاموش", "features")],
         [btn("✖️ بستن", "close")],
     ])
 
@@ -1903,27 +1943,41 @@ def user_kb(uid, banned):
         [btn("🧹 پاک کردن تاریخچه", f"clearh:{uid}"),
          btn("💬 پیام مستقیم", f"dm:{uid}")],
         [btn("🎁 هدیه توکن", f"gift:{uid}")],
+        [btn("⭐ اشتراک ۳۰ روز", f"subg:{uid}:30", "success"),
+         btn("⭐ اشتراک ۹۰ روز", f"subg:{uid}:90", "success")],
+        [btn("🚫 لغو اشتراک", f"subx:{uid}", "danger")],
         [btn("🔙 لیست کاربران", "users:0")],
     ])
 
 
 def stats_text():
+    now_s = _utc_now().strftime(_WINDOW_FMT)
     total = db_run("SELECT COUNT(*) AS c FROM users", fetch="one")["c"]
     banned = db_run("SELECT COUNT(*) AS c FROM users WHERE is_banned=1", fetch="one")["c"]
+    new_week = db_run("SELECT COUNT(*) AS c FROM users WHERE joined_at >= datetime('now','-7 days')",
+                      fetch="one")["c"]
+    today = db_run("SELECT COUNT(*) AS c FROM users WHERE date(last_seen)=date('now')", fetch="one")["c"]
+    subs = db_run("SELECT COUNT(*) AS c FROM users WHERE sub_until > ?", (now_s,), "one")["c"]
     msgs = db_run("SELECT COALESCE(SUM(msg_count),0) AS c FROM users", fetch="one")["c"]
-    today = db_run(
-        "SELECT COUNT(*) AS c FROM users WHERE date(last_seen)=date('now')", fetch="one"
-    )["c"]
+    img_today = db_run("SELECT COUNT(*) AS c FROM image_log WHERE date(created_at)=date('now')",
+                       fetch="one")["c"]
+    paid = db_run("SELECT COUNT(*) AS c, COALESCE(SUM(amount),0) AS s FROM payments WHERE status='approved'",
+                  fetch="one")
+    pending = db_run("SELECT COUNT(*) AS c FROM payments WHERE status='pending'", fetch="one")["c"]
     up = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=1", fetch="one")["c"]
     down = db_run("SELECT COUNT(*) AS c FROM feedback WHERE rating=-1", fetch="one")["c"]
     model = esc(get_setting("model", AI_MODEL))
     return (
-        "📊 <b>آمار</b>\n\n"
-        f"👥 کل کاربران: {total}\n"
-        f"🟢 فعال امروز: {today}\n"
-        f"🚫 مسدود: {banned}\n"
+        "📊 <b>داشبورد</b>\n\n"
+        f"👥 کل کاربران: <b>{total}</b>  (جدید ۷ روز: {new_week})\n"
+        f"🟢 فعال امروز: <b>{today}</b>\n"
+        f"⭐ اشتراکی فعال: <b>{subs}</b>\n"
+        f"🚫 مسدود: {banned}\n\n"
         f"💬 کل پیام‌های AI: {msgs}\n"
-        f"👍 رأی مثبت: {up}  |  👎 رأی منفی: {down}\n"
+        f"🎨 عکس امروز: {img_today}\n"
+        f"👍 {up}  |  👎 {down}\n\n"
+        f"🧾 پرداخت تأییدشده: <b>{paid['c']}</b> ({paid['s']:,} تومان)\n"
+        f"⏳ پرداخت در انتظار: {pending}\n\n"
         f"🧠 مدل: <code>{model}</code>\n"
         f"🔌 API: <code>{esc(get_setting('api_pref', 'auto'))}</code>"
     )
@@ -1962,7 +2016,7 @@ def help_text():
         "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
         "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
-        f"• /image توضیح ← ساخت عکس ({IMAGE_TOKEN_COST} توکن، {IMAGE_WEEKLY_LIMIT} بار در هفته)\n"
+        f"• /image توضیح ← ساخت عکس ({cfg('image_cost', IMAGE_TOKEN_COST)} توکن، {cfg('image_weekly', IMAGE_WEEKLY_LIMIT)} بار در هفته)\n"
         "• /profile ← پروفایلت: پلن، توکن و وضعیت\n"
         "• /prices ← نرخ دلار، یورو و طلا\n"
         "• /pdf ← چند عکس رو به یه PDF تبدیل کن (با /done)\n"
@@ -2265,9 +2319,9 @@ async def cmd_image(message: Message, bot: Bot, command: CommandObject):
                 f"دوباره بعد از <b>{images_reset_text(user.id)}</b> می‌تونی."
             )
             return
-        spent = spend_credits(user.id, IMAGE_TOKEN_COST)
+        spent = spend_credits(user.id, cfg('image_cost', IMAGE_TOKEN_COST))
         if spent is None:
-            await message.answer(f"🎟 ساخت عکس {IMAGE_TOKEN_COST} توکن می‌خواد و الان توکن کافی نداری.")
+            await message.answer(f"🎟 ساخت عکس {cfg('image_cost', IMAGE_TOKEN_COST)} توکن می‌خواد و الان توکن کافی نداری.")
             return
 
     placeholder = await message.answer("🎨 <i>دارم عکسو می‌سازم… چند ثانیه صبر کن</i>")
@@ -2465,6 +2519,23 @@ async def got_dm(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
 
 
+@router.message(Admin.limit, F.text)
+async def got_limit(message: Message, state: FSMContext):
+    key = (await state.get_data()).get("key")
+    raw = message.text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    try:
+        n = int(raw)
+    except ValueError:
+        await message.answer("فقط عدد بفرست.")
+        return
+    if key not in LIMIT_KEYS or n < 0 or n > 100000:
+        await message.answer("عدد باید بین ۰ تا ۱۰۰٬۰۰۰ باشه.")
+        return
+    set_setting("lim_" + key, str(n))
+    await state.clear()
+    await message.answer(f"✅ «{LIMIT_KEYS[key][0]}» شد: {n}\n\n" + limits_text(), reply_markup=limits_kb())
+
+
 @router.message(Admin.gift, F.text)
 async def got_gift(message: Message, state: FSMContext, bot: Bot):
     target = (await state.get_data()).get("target")
@@ -2612,6 +2683,32 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await state.clear()
         await edit_screen(cb, ADMIN_HOME, admin_kb())
 
+    elif action == "subg":
+        uid_s, _, days_s = arg.partition(":")
+        uid, days = int(uid_s), int(days_s)
+        activate_subscription(uid, days)
+        await show_user(cb, uid)
+        try:
+            await bot.send_message(uid, f"⭐ سازنده اشتراک {days} روزه برات فعال کرد! 💜")
+        except Exception:
+            pass
+
+    elif action == "subx":
+        db_exec("UPDATE users SET sub_until=NULL WHERE id=?", (int(arg),))
+        await show_user(cb, int(arg))
+
+    elif action == "limits":
+        await edit_screen(cb, limits_text(), limits_kb())
+
+    elif action == "lim":
+        if arg not in LIMIT_KEYS:
+            return
+        await state.set_state(Admin.limit)
+        await state.update_data(key=arg)
+        await cb.message.answer(
+            f"عدد جدید برای «{LIMIT_KEYS[arg][0]}» رو بفرست (فعلی: {cfg(arg, LIMIT_KEYS[arg][1])})"
+        )
+
     elif action == "users":
         await show_users(cb, int(arg or 0))
 
@@ -2673,18 +2770,24 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.answer("❌ لغو شد.")
 
     elif action == "broadcast":
+        await cb.message.answer("📢 به کی بفرستم؟", reply_markup=bc_target_kb())
+
+    elif action == "bcto":
         await state.set_state(Admin.broadcast)
+        await state.update_data(target=arg)
         await cb.message.answer("متن پیام همگانی رو بفرست ✍️ (بعدش ازت تأیید می‌گیرم)")
 
     elif action == "bc":
         if arg == "go":
-            text = (await state.get_data()).get("text")
+            data = await state.get_data()
+            text = data.get("text")
+            target = data.get("target", "all")
             await state.clear()
             if not text:
                 await cb.message.answer("متنی برای ارسال پیدا نشد.")
                 return
             await cb.message.answer("⏳ در حال ارسال…")
-            ok, fail = await do_broadcast(bot, text)
+            ok, fail = await do_broadcast(bot, text, target)
             await cb.message.answer(f"✅ ارسال شد: {ok}\n❌ ناموفق: {fail}")
         else:
             await state.clear()
@@ -2961,8 +3064,8 @@ def plans_text(uid) -> str:
     rows = "\n".join(f"💠 <b>{p['title']}</b>: {p['price']:,} تومان ({p['days']} روز)" for p in PLANS.values())
     return card("⭐", "اشتراک nobody", (
         "با اشتراک:\n"
-        f"🎟 هر {CREDIT_WINDOW_HOURS} ساعت <b>{SUB_CREDITS_PER_WINDOW}</b> توکن (به‌جای {DAILY_CREDITS})\n"
-        f"🎨 <b>{SUB_IMAGE_WEEKLY_LIMIT}</b> عکس در هفته (به‌جای {IMAGE_WEEKLY_LIMIT})\n\n"
+        f"🎟 هر {CREDIT_WINDOW_HOURS} ساعت <b>{cfg('sub_credits', SUB_CREDITS_PER_WINDOW)}</b> توکن (به‌جای {cfg('daily_credits', DAILY_CREDITS)})\n"
+        f"🎨 <b>{cfg('sub_image_weekly', SUB_IMAGE_WEEKLY_LIMIT)}</b> عکس در هفته (به‌جای {cfg('image_weekly', IMAGE_WEEKLY_LIMIT)})\n\n"
         f"{rows}\n\n"
         f"{sub_line(uid)}"
     ))
@@ -3042,8 +3145,8 @@ def subscription_card_file(data):
             if c["saving"]:
                 d.text((x0 + pad, 393), _t(f"صرفه‌جویی {_num(c['saving'])}٪ نسبت به ماهانه",
                                            f"Save {c['saving']}% vs monthly"), font=_font(26), fill=accent)
-            d.text((x0 + pad, 425), _t(f"{SUB_CREDITS_PER_WINDOW} توکن · {SUB_IMAGE_WEEKLY_LIMIT} عکس هفتگی",
-                                       f"{SUB_CREDITS_PER_WINDOW} tokens · {SUB_IMAGE_WEEKLY_LIMIT} images/week"),
+            d.text((x0 + pad, 425), _t(f"{cfg('sub_credits', SUB_CREDITS_PER_WINDOW)} توکن · {cfg('sub_image_weekly', SUB_IMAGE_WEEKLY_LIMIT)} عکس هفتگی",
+                                       f"{cfg('sub_credits', SUB_CREDITS_PER_WINDOW)} tokens · {cfg('sub_image_weekly', SUB_IMAGE_WEEKLY_LIMIT)} images/week"),
                    font=_font(24), fill=soft)
         d.text((80, 563), _t("یکی از پلن‌ها رو بزن، بعد از واریز رسید رو بفرست",
                              "Pick a plan, then send the receipt after payment"), font=_font(26), fill=soft)
@@ -3160,8 +3263,8 @@ async def handle_payment_decision(cb: CallbackQuery, bot: Bot, approve: bool, pi
         until = activate_subscription(row["user_id"], plan["days"])
         status = f"✅ تأیید شد؛ اشتراک تا {until.astimezone(TEHRAN):%Y-%m-%d %H:%M}"
         user_text = card("🎉", "اشتراکت فعال شد", (
-            f"پلن {plan['title']} فعاله. هر {CREDIT_WINDOW_HOURS} ساعت <b>{SUB_CREDITS_PER_WINDOW}</b> توکن "
-            f"و <b>{SUB_IMAGE_WEEKLY_LIMIT}</b> عکس در هفته داری.\nممنون که حمایت می‌کنی 💜"
+            f"پلن {plan['title']} فعاله. هر {CREDIT_WINDOW_HOURS} ساعت <b>{cfg('sub_credits', SUB_CREDITS_PER_WINDOW)}</b> توکن "
+            f"و <b>{cfg('sub_image_weekly', SUB_IMAGE_WEEKLY_LIMIT)}</b> عکس در هفته داری.\nممنون که حمایت می‌کنی 💜"
         ))
     else:
         status = "❌ رد شد"
