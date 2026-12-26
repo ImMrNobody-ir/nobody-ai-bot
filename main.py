@@ -2010,7 +2010,6 @@ async def show_user(cb: CallbackQuery, uid: int):
 
 
 # ---------- دستورات ----------
-@router.message(CommandStart())
 async def start_intro(message: Message):
     """انیمیشن کوتاه قبل از منو: اسم برند تایپ می‌شه و بعد پیام پاک می‌شه. خطا = بی‌صدا رد شدن."""
     msg = None
@@ -2044,6 +2043,7 @@ def user_welcome_text(user, theme=None) -> str:
                                icon=theme["welcome"], theme=theme["name"], sep=SEP)
 
 
+@router.message(CommandStart())
 async def cmd_start(message: Message):
     upsert_user(message.from_user)
     name = esc(message.from_user.first_name or "")
