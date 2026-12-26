@@ -49,6 +49,9 @@ from tools import (
     TOOL_LABELS,
     list_memories,
     forget_memories,
+    fa_num,
+    fetch_market_rates,
+    price_rows,
     memory_block,
     memory_enabled,
     set_memory_enabled,
@@ -1875,6 +1878,9 @@ def user_home_kb():
         btn("⭐ اشتراک", "buy", "success"),
         btn("💡 نمونه سؤال", "examples"),
     ], [
+        btn("💱 نرخ ارز و طلا", "prices"),
+        btn("🖼 عکس به PDF", "pdf"),
+    ], [
         btn("❓ راهنما", "help"),
         btn("🔄 ریست گفتگو", "reset"),
     ]])
@@ -1966,6 +1972,8 @@ def help_text():
         "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
         f"• /image توضیح ← ساخت عکس ({IMAGE_TOKEN_COST} توکن، {IMAGE_WEEKLY_LIMIT} بار در هفته)\n"
         "• /profile ← پروفایلت: پلن، توکن و وضعیت\n"
+        "• /prices ← نرخ دلار، یورو و طلا\n"
+        "• /pdf ← چند عکس رو به یه PDF تبدیل کن (با /done)\n"
         "• /memory ← حافظه‌ی بلندمدت (/memory on یا off)\n"
         "• /forget شماره یا all ← پاک‌کردن حافظه\n"
         "• /reset ← پاک‌کردن گفتگو\n"
@@ -2018,6 +2026,27 @@ async def show_user(cb: CallbackQuery, uid: int):
 
 # ---------- دستورات ----------
 @router.message(CommandStart())
+async def start_intro(message: Message):
+    """انیمیشن کوتاه قبل از منو: اسم برند تایپ می‌شه و بعد پیام پاک می‌شه. خطا = بی‌صدا رد شدن."""
+    msg = None
+    try:
+        msg = await message.answer("▫️")
+        for frame in ("<b>nob</b>▌", "<b>nobody</b>▌"):
+            await asyncio.sleep(0.35)
+            await msg.edit_text(frame)
+        await asyncio.sleep(0.35)
+        await msg.edit_text("✨ <i>خوش اومدی…</i>")
+        await asyncio.sleep(0.4)
+    except Exception:
+        log.debug("start intro skipped", exc_info=True)
+    finally:
+        if msg is not None:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+
+
 def user_welcome_text(user, theme=None) -> str:
     """متن منوی اصلی کاربر عادی. theme اگه نباشه، تم فعلی خونده می‌شه."""
     uid = user.id
@@ -2039,6 +2068,7 @@ async def cmd_start(message: Message):
         theme = rotate_theme(message.from_user.id)
         uid = message.from_user.id
         welcome = user_welcome_text(message.from_user, theme)
+        await start_intro(message)
         banner = await user_banner(message.bot, message.from_user)
         private = message.chat.type == "private"
         old = db_run("SELECT menu_msg FROM users WHERE id=?", (uid,), "one") if private else None
@@ -2510,6 +2540,23 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if action == "profile":
         await cb.answer()
         await cb.message.answer(profile_text(cb.from_user), reply_markup=back_kb())
+        return
+
+    if action == "prices":
+        await cb.answer()
+        text = await prices_text()
+        if cb.message.photo:
+            await cb.message.answer(text, reply_markup=prices_kb())
+        else:
+            await safe_edit(cb.message, text, prices_kb())
+        return
+
+    if action == "pdf":
+        await cb.answer()
+        if cb.message.chat.type != "private":
+            await cb.message.answer("عکس به PDF رو توی پیوی بگیر 🙂")
+            return
+        await start_pdf(cb.message, state)
         return
 
     if action == "reset":
@@ -3197,6 +3244,113 @@ async def cmd_enhance(message: Message, bot: Bot):
                                caption="✨ کیفیت عکس بالاتر رفت")
     await message.answer_document(BufferedInputFile(out, filename="enhanced.jpg"),
                                   caption="📎 نسخه‌ی کامل بدون فشرده‌سازی تلگرام")
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
+# ---------- نرخ ارز و طلا ----------
+def prices_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🔄 بروزرسانی", "prices", "primary")],
+        [btn("🔙 بازگشت", "home")],
+    ])
+
+
+async def prices_text() -> str:
+    rates = await fetch_market_rates()
+    if not rates:
+        return card("💱", "نرخ ارز و طلا", "الان نتونستم نرخ‌ها رو بگیرم. یه کم بعد دوباره بزن 🙏")
+    body = "\n".join(f"{label}  <b>{fa_num(value)}</b> تومان" for label, value in price_rows(rates))
+    stamp = datetime.now(TEHRAN).strftime("%H:%M")
+    return card("💱", "نرخ ارز و طلا", body, footer=f"ساعت {stamp} · قیمت طلا تخمینیه")
+
+
+@router.message(Command("prices"))
+async def cmd_prices(message: Message):
+    upsert_user(message.from_user)
+    await message.answer(await prices_text(), reply_markup=prices_kb())
+
+
+# ---------- عکس به PDF ----------
+class PdfMode(StatesGroup):
+    collecting = State()
+
+
+PDF_MAX_PAGES = 10
+PDF_START_TEXT = card("🖼", "عکس به PDF", (
+    f"عکس‌هات رو یکی‌یکی بفرست (حداکثر {PDF_MAX_PAGES} تا).\n"
+    "وقتی تموم شد <b>/done</b> بزن تا PDF بسازم، یا <b>/cancel</b> برای لغو."
+), footer="هر عکس یه صفحه‌ی PDF می‌شه، به ترتیب ارسال.")
+
+
+async def start_pdf(message: Message, state: FSMContext):
+    await state.set_state(PdfMode.collecting)
+    await state.update_data(files=[])
+    await message.answer(PDF_START_TEXT)
+
+
+@router.message(Command("pdf"))
+async def cmd_pdf(message: Message, state: FSMContext):
+    upsert_user(message.from_user)
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply("عکس به PDF رو توی پیوی بگیر 🙂")
+        return
+    await start_pdf(message, state)
+
+
+@router.message(PdfMode.collecting, F.photo, F.chat.type == ChatType.PRIVATE)
+async def pdf_collect(message: Message, state: FSMContext):
+    files = (await state.get_data()).get("files", [])
+    if len(files) >= PDF_MAX_PAGES:
+        await message.reply(f"به سقف {PDF_MAX_PAGES} عکس رسیدی. <b>/done</b> بزن.")
+        return
+    files.append(message.photo[-1].file_id)
+    await state.update_data(files=files)
+    left = PDF_MAX_PAGES - len(files)
+    await message.reply(f"✅ {len(files)} عکس ثبت شد · {left} تای دیگه ممکنه · <b>/done</b> برای ساخت")
+
+
+@router.message(PdfMode.collecting, Command("cancel"))
+async def pdf_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.reply("لغو شد 👌")
+
+
+async def build_pdf(bot: Bot, file_ids: list) -> bytes:
+    images = []
+    for fid in file_ids:
+        buf = io.BytesIO()
+        await bot.download(fid, destination=buf)
+        images.append(ImageOps.exif_transpose(Image.open(io.BytesIO(buf.getvalue()))).convert("RGB"))
+
+    def _render():
+        out = io.BytesIO()
+        images[0].save(out, "PDF", save_all=True, append_images=images[1:], resolution=150.0)
+        return out.getvalue()
+
+    return await asyncio.to_thread(_render)
+
+
+@router.message(PdfMode.collecting, Command("done"))
+async def pdf_done(message: Message, state: FSMContext, bot: Bot):
+    files = (await state.get_data()).get("files", [])
+    if not files:
+        await message.reply("هنوز عکسی نفرستادی. یه عکس بفرست و بعد <b>/done</b> بزن.")
+        return
+    await state.clear()
+    status = await message.reply("📄 دارم PDF رو می‌سازم…")
+    try:
+        data = await build_pdf(bot, files)
+    except Exception:
+        log.exception("pdf build failed")
+        await safe_edit(status, "⚠️ نشد PDF بسازم. یه بار دیگه امتحان کن.")
+        return
+    await message.answer_document(
+        BufferedInputFile(data, filename="nobody.pdf"),
+        caption=f"📄 {len(files)} صفحه، آماده‌ست.",
+    )
     try:
         await status.delete()
     except Exception:
