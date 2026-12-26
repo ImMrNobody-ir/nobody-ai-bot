@@ -1500,25 +1500,10 @@ TOKENS_BG = _asset_path("TOKENS_CARD_BG", "assets/card_tokens.png")
 HELP_BG = _asset_path("HELP_CARD_BG", "assets/card_help.png")
 WEATHER_BG = _asset_path("WEATHER_CARD_BG", "assets/card_weather.png")
 SUB_BG = _asset_path("SUB_CARD_BG", "assets/card_subscription.png")
-# فونت نستعلیق برای عنوان کارت‌ها. نستعلیق فقط با raqm درست شکل می‌گیره؛ اگه فایل یا raqm نبود، فونت فارسی معمولی استفاده می‌شه
-NASTALIQ_FONT = _asset_path("NASTALIQ_FONT", "fonts/NotoNastaliqUrdu-Regular.ttf")
-NASTALIQ_OK = NASTALIQ_FONT.is_file() and features.check("raqm")
-
-
-@lru_cache(maxsize=64)
-def _nastaliq(size: int):
-    return ImageFont.truetype(str(NASTALIQ_FONT), size, layout_engine=ImageFont.Layout.RAQM)
-
-
 def _draw_heading(d, xy, fa_text: str, en_text: str, size: int, fill):
-    """عنوان کارت. با نستعلیق اگه فونتش هست؛ متن خام می‌ره چون شکل‌دهی با خود فونت انجام می‌شه."""
-    if NASTALIQ_OK:
-        try:
-            d.text(xy, fa_text, font=_nastaliq(size), fill=fill, anchor="la", direction="rtl", language="fa")
-            return
-        except OSError:
-            log.warning("nastaliq font could not be loaded")
+    """عنوان کارت با فونت وزیرمتن و شکل‌دهی فارسی (همون مسیر بقیه‌ی متن‌های کارت)."""
     d.text(xy, _t(fa_text, en_text), font=_font(size), fill=fill)
+
 
 # مختصات از خود تصویرهای کارت خونده شده (۱۲۸۰×۶۴۰)
 BAR_X0, BAR_PITCH, BAR_W, BAR_Y0, BAR_Y1 = 170, 51.3, 41, 411, 493
@@ -3751,8 +3736,8 @@ async def on_error(event: ErrorEvent):
 
 
 async def main():
-    log.info("fonts: vazirmatn=%s nastaliq=%s raqm=%s",
-             Path(BANNER_FONT).is_file(), NASTALIQ_FONT.is_file(), features.check("raqm"))
+    log.info("fonts: vazirmatn=%s raqm=%s",
+             Path(BANNER_FONT).is_file(), features.check("raqm"))
     global BOT, BOT_USERNAME
     init_db()
     BOT = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
