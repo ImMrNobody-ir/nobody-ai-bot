@@ -6,6 +6,7 @@ import json
 import logging
 import operator
 import os
+import time
 import re
 import socket
 import sqlite3
@@ -501,7 +502,7 @@ TOOL_ICONS = {
     "save_note": "📝", "list_notes": "📝", "delete_note": "🗑", "set_reminder": "⏰",
     "list_reminders": "⏰", "get_weather": "🌦", "get_date": "📅", "wiki_search": "📖",
     "create_text_file": "📄",
-    "remember": "🧠", "forget_memory": "🧠",
+    "remember": "🧠", "forget_memory": "🧠", "get_prices": "💱",
 }
 
 
@@ -738,6 +739,65 @@ async def _forget_memory(args, ctx):
     return "پاک شد." if n else "همچین حافظه‌ای پیدا نشد."
 
 
+PRICE_API_URL = os.getenv("PRICE_API_URL", "https://open.er-api.com/v6/latest/USD")
+PRICE_TTL_SECONDS = 600
+_price_cache = {"at": 0.0, "rates": None}
+
+
+def fa_num(value) -> str:
+    """عدد با جداکننده‌ی هزارگان و رقم فارسی، مثلاً ۱٬۲۳۴٬۵۶۷."""
+    text = f"{round(value):,}".replace(",", "٬")
+    return text.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+async def fetch_market_rates():
+    """نرخ هر واحد به ازای یک دلار (IRR، EUR، XAU و...). ۱۰ دقیقه کش می‌شه.
+    اگه API جواب نداد، آخرین نرخ کش‌شده یا None."""
+    now = time.monotonic()
+    if _price_cache["rates"] and now - _price_cache["at"] < PRICE_TTL_SECONDS:
+        return _price_cache["rates"]
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.get(PRICE_API_URL)
+            r.raise_for_status()
+            rates = (r.json() or {}).get("rates") or {}
+    except Exception:
+        log.exception("price fetch failed")
+        return _price_cache["rates"]
+    if not rates.get("IRR"):
+        return _price_cache["rates"]
+    _price_cache.update(at=now, rates=rates)
+    return rates
+
+
+def price_rows(rates) -> list:
+    """ردیف‌های قیمت به تومان: [(برچسب، مقدار)]. طلا فقط اگه XAU توی نرخ‌ها باشه."""
+    irr = rates["IRR"]  # ریال برای هر دلار؛ هر ۱۰ ریال = ۱ تومان
+
+    def toman_per_unit(code):
+        per_usd = rates.get(code)
+        return irr / per_usd / 10 if per_usd else None
+
+    rows = [("🇺🇸 دلار", irr / 10)]
+    for code, label in (("EUR", "🇪🇺 یورو"), ("GBP", "🇬🇧 پوند"), ("AED", "🇦🇪 درهم"), ("TRY", "🇹🇷 لیر ترکیه")):
+        value = toman_per_unit(code)
+        if value:
+            rows.append((label, value))
+    xau = rates.get("XAU")  # واحد طلا (تروی اونس) برای هر دلار
+    if xau:
+        usd_per_gram_18k = (1 / xau) / 31.1035 * 0.75
+        rows.append(("🥇 طلای ۱۸ عیار (هر گرم، تخمینی)", usd_per_gram_18k * irr / 10))
+    return rows
+
+
+async def _get_prices(args, ctx):
+    rates = await fetch_market_rates()
+    if not rates:
+        return "الان نرخ‌ها در دسترس نیستن."
+    lines = [f"{label}: {fa_num(value)} تومان" for label, value in price_rows(rates)]
+    return "\n".join(lines) + "\n(قیمت طلا تخمینیه و از نرخ جهانی حساب شده)"
+
+
 def _tool(name, description, props=None, required=None):
     return {
         "type": "function",
@@ -775,6 +835,7 @@ PUBLIC_TOOLS = [
     _tool("forget_memory", "Delete one saved memory by its number, when the user asks you to forget something. "
           "The numbers appear in the memory list.",
           {"memory_id": _INT}, ["memory_id"]),
+    _tool("get_prices", "Get current exchange rates in Toman (USD, EUR, GBP, AED, TRY) and the estimated gold price per gram (18k) in Toman."),
     _tool("list_reminders", "List the current user's upcoming reminders."),
     _tool("get_weather", "Get current weather and a 3-day forecast for a city. Accepts Persian or English city names.",
           {"city": _STR}, ["city"]),
@@ -805,6 +866,7 @@ HANDLERS = {
     "read_url": _read_url,
     "save_note": _save_note,
     "remember": _remember,
+    "get_prices": _get_prices,
     "forget_memory": _forget_memory,
     "list_notes": _list_notes,
     "delete_note": _delete_note,
@@ -829,6 +891,7 @@ TOOL_LABELS = {
     "read_url": "خواندن لینک",
     "save_note": "ذخیره یادداشت",
     "remember": "ذخیره‌ی حافظه",
+    "get_prices": "نرخ ارز و طلا",
     "forget_memory": "پاک‌کردن حافظه",
     "list_notes": "جست‌وجوی یادداشت‌ها",
     "delete_note": "حذف یادداشت",
