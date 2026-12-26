@@ -276,7 +276,6 @@ flowchart LR
 | `DB_PATH` | `bot.db` | مسیر دیتابیس SQLite (روی Railway: `/data/bot.db`) |
 | `BANNER` | `banner.png` | بنر منوی ربات |
 | `BANNER_FONT` | `fonts/Vazirmatn-Bold.ttf` | فونت فارسی |
-| `NASTALIQ_FONT` | `fonts/NotoNastaliqUrdu-Regular.ttf` | فونت نستعلیق برای عنوان کارت‌ها |
 | `TOKENS_CARD_BG` · `HELP_CARD_BG` · `WEATHER_CARD_BG` · `SUB_CARD_BG` | `assets/…` | پس‌زمینه‌ی کارت‌ها |
 | `FORCE_CHANNEL` | — | کانال اجباری مثل `@mychannel`؛ ربات باید توش ادمین باشه |
 | `LOG_CHAT_ID` | پیوی سازنده | چت مقصد لاگ زنده |
@@ -313,7 +312,7 @@ nobody-bot/
 ├── nixpacks.toml        # پکیج سیستمی برای build (libraqm)
 ├── banner.png · .svg    # بنر منو
 ├── assets/              # پس‌زمینه‌ی کارت‌ها (.png)
-└── fonts/               # Vazirmatn-Bold.ttf و NotoNastaliqUrdu-Regular.ttf
+└── fonts/               # Vazirmatn-Bold.ttf
 ```
 
 ---
