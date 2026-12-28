@@ -167,19 +167,21 @@ ADMIN_HOME = (
     "هر کدوم رو بزنی همون‌جا باز می‌شه 👇"
 )
 USER_WELCOME = (
-    "{icon} <b>{greet}، {name}</b> {icon}\n"
+    "<code>nobody@bot:~$</code> {icon} <b>{greet}، {name}</b>\n"
     "<i>دستیار هوش‌مصنوعی تو، با همه‌ی ابزارها</i>\n"
     "{sep}\n"
-    "<blockquote>✦ <b>گفتگو</b>: هر سوالی، با هوش مصنوعی\n"
-    "✦ <b>تصویر</b>: تحلیل عکس، بهتر کردنش با /enhance، ساخت با /image\n"
-    "✦ <b>فایل</b>: خلاصه‌ی PDF و متن، تبدیل عکس به PDF\n"
-    "✦ <b>ابزار</b>: ترجمه با /translate، معلم با /quiz، ماشین‌حساب\n"
-    "✦ <b>روزمره</b>: یادآوری، یادداشت، آب‌وهوا، نرخ ارز و طلا</blockquote>\n"
+    "<blockquote>▸ <code>chat</code>  هر سوالی، با هوش مصنوعی\n"
+    "▸ <code>/image</code>  ساخت عکس · {img_cost} توکن\n"
+    "▸ <code>/enhance</code>  بهتر کردن عکس\n"
+    "▸ <code>/translate</code>  ترجمه · <code>/quiz</code>  معلم\n"
+    "▸ <code>/pdf</code>  عکس به PDF · فایل: خلاصه\n"
+    "▸ <code>/prices</code>  بازار · <code>/weather</code>  هوا</blockquote>\n"
     "{sep}\n"
-    "🎟 <b>{daily}</b> از {total} توکن  {bar}\n"
+    "<code>TOKENS</code>  <b>{daily}</b>/{total}  {bar}\n"
     "{sub}\n"
-    "⏳ شارژ بعدی: {reset}\n\n"
-    "<i>🎨 تم امروزت: {theme} · توی گروه منشنم کن یا ریپلای بزن</i>\n"
+    "<code>RESET</code>   {reset}\n"
+    "{sep}\n"
+    "<i>{theme}</i> · منشنم کن یا ریپلای بزن\n"
 )
 JOIN_TEXT = "اول باید توی کانال عضو بشی، بعد بیا 👇"
 def examples_text() -> str:
@@ -1936,21 +1938,21 @@ def back_kb():
 
 def user_home_kb():
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        btn("🎟 توکن‌هام", "credits", "primary"),
-        btn("👤 پروفایلم", "profile"),
+        btn("▸ توکن‌هام", "credits"),
+        btn("▸ پروفایلم", "profile"),
     ], [
-        btn("⭐ اشتراک", "buy", "success"),
-        btn("💡 نمونه سؤال", "examples"),
+        btn("★ اشتراک", "buy", "success"),
+        btn("▸ نمونه سؤال", "examples"),
     ], [
-        btn("💱 بازار امروز", "prices"),
-        btn("📑 عکس به PDF", "pdf"),
+        btn("▸ بازار امروز", "prices"),
+        btn("▸ عکس به PDF", "pdf"),
     ], [
-        btn("❓ راهنما", "help"),
-        btn("✨ گفتگوی تازه", "reset"),
+        btn("▸ راهنما", "help"),
+        btn("▸ گفتگوی تازه", "reset"),
     ]])
     if MINI_APP_URL:
         kb.inline_keyboard.insert(0, [InlineKeyboardButton(
-            text="🎨 مینی‌اپ nobody", web_app=WebAppInfo(url=MINI_APP_URL))])
+            text="▸ مینی‌اپ nobody", web_app=WebAppInfo(url=MINI_APP_URL))])
     return kb
 
 
@@ -2137,7 +2139,8 @@ def user_welcome_text(user, theme=None) -> str:
     total = window_total(uid)
     return USER_WELCOME.format(name=name, daily=daily, total=total, bar=bar(daily, total),
                                sub=sub_line(uid), reset=reset_in_text(uid), greet=greeting(),
-                               icon=theme["welcome"], theme=theme["name"], sep=SEP)
+                               icon=theme["welcome"], theme=theme["name"], sep=SEP,
+                               img_cost=cfg("image_cost", IMAGE_TOKEN_COST))
 
 
 @router.message(CommandStart())
