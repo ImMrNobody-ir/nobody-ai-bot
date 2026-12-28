@@ -51,6 +51,7 @@ from tools import (
     list_memories,
     forget_memories,
     fa_num,
+    gregorian_to_jalali,
     fetch_market_rates,
     price_rows,
     memory_block,
@@ -251,6 +252,7 @@ FEATURES = [
     ("quiz", "🎓 معلم خصوصی"),
     ("task", "⚡ کار خودکار"),
     ("inline", "🔎 حالت اینلاین"),
+    ("dice", "🎲 بازی تاس"),
 ]
 FEATURE_LABELS = dict(FEATURES)
 BOT_OFF_TEXT = "🔌 ربات الان موقتاً خاموشه. به‌زودی برمی‌گرده."
@@ -2652,6 +2654,11 @@ async def got_model(message: Message, state: FSMContext):
 async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     action, _, arg = (cb.data or "").partition(":")
 
+    if action == "dice":
+        op, _, gid = arg.partition(":")
+        await dice_callback(cb, bot, op, gid)
+        return
+
     # ----- دکمه‌های عمومی (همه می‌تونن بزنن) -----
     if action == "help":
         await cb.answer()
@@ -3831,6 +3838,28 @@ def _article(title: str, description: str, text: str):
     )
 
 
+_PRICE_PHRASES = ("دلار", "یورو", "طلا", "نرخ ارز", "قیمت ارز")
+_TIME_PHRASES = ("ساعت چنده", "ساعت چند", "تاریخ امروز", "امروز چندمه", "امروز چنده", "امروز چه تاریخیه")
+
+
+async def _instant_answer(query: str):
+    """سؤال‌های ساده‌ی نرخ و تاریخ رو فوری و بدون توکن جواب می‌ده. اگه نبود None."""
+    q = query.strip()
+    if len(q) > 30:
+        return None
+    if any(p in q for p in _PRICE_PHRASES):
+        rates = await fetch_market_rates()
+        if not rates:
+            return None
+        lines = [f"{label}: {fa_num(int(round(v)))} تومان" for label, v in price_rows(rates)]
+        return "💱 نرخ امروز", "\n".join(lines)
+    if any(p in q for p in _TIME_PHRASES):
+        now = datetime.now(TEHRAN)
+        jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
+        return "🕒 ساعت و تاریخ", f"📅 {fa_num(jy)}/{fa_num(jm)}/{fa_num(jd)}\n🕒 ساعت {fa_num(now.strftime('%H:%M'))} (تهران)"
+    return None
+
+
 @router.inline_query()
 async def inline_answer(q: InlineQuery, bot: Bot):
     """حالت اینلاین: توی هر چتی @ربات سؤال رو بنویسه و جواب همون‌جا میاد."""
@@ -3858,6 +3887,12 @@ async def inline_answer(q: InlineQuery, bot: Bot):
         result, ok = math
         out = f"{query} = {result}" if ok else result
         await q.answer([_article("🧮 " + out, "نتیجه‌ی ماشین‌حساب", out)], cache_time=30, is_personal=True)
+        return
+
+    instant = await _instant_answer(query)
+    if instant:
+        title, text = instant
+        await q.answer([_article(title, text[:100], text)], cache_time=60, is_personal=True)
         return
 
     if not is_admin(user.id) and rate_limited(user.id):
@@ -3894,6 +3929,104 @@ async def inline_answer(q: InlineQuery, bot: Bot):
         return
 
     await q.answer([_article("🤖 " + answer[:60], answer[:100], answer)], cache_time=0, is_personal=True)
+
+
+# ---------- بازی تاس دونفره ----------
+DICE_GAMES: dict[str, dict] = {}  # gid -> وضعیت بازی (توی حافظه؛ با ری‌استارت پاک می‌شه)
+DICE_TTL = 1800  # ثانیه
+
+
+def _dice_text(g) -> str:
+    lines = ["🎲 <b>بازی تاس دونفره</b>", ""]
+    colors = ["🟣", "🟢"]
+    for i, p in enumerate(g["players"]):
+        roll = g["rolls"].get(p["id"])
+        mark = f" → <b>{roll}</b>" if roll else ""
+        lines.append(f"{colors[i]} {esc(p['name'])}{mark}")
+    if len(g["players"]) < 2:
+        lines.append("\nمنتظر نفر دوم… روی «🙋 بپیوند» بزن")
+    elif g.get("result"):
+        lines.append("\n" + g["result"])
+    else:
+        cur = g["players"][g["turn"]]
+        lines.append(f"\nنوبت {esc(cur['name'])} 👇")
+    return "\n".join(lines)
+
+
+def _dice_kb(gid: str, g):
+    if g.get("done"):
+        return InlineKeyboardMarkup(inline_keyboard=[[btn("🔁 بازی تازه", "dice:new", "success")]])
+    if len(g["players"]) < 2:
+        return InlineKeyboardMarkup(inline_keyboard=[[btn("🙋 بپیوند", f"dice:join:{gid}", "success")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("🎲 بنداز", f"dice:roll:{gid}", "success")]])
+
+
+@router.message(Command("dice"))
+async def cmd_dice(message: Message):
+    if not feature_on("dice"):
+        await message.answer(FEATURE_OFF_TEXT)
+        return
+    now = time.monotonic()
+    for old_gid in [k for k, v in DICE_GAMES.items() if now - v["at"] > DICE_TTL]:
+        DICE_GAMES.pop(old_gid, None)
+    gid = uuid.uuid4().hex[:8]
+    me = message.from_user
+    g = {"chat": message.chat.id, "players": [{"id": me.id, "name": me.first_name or "بازیکن"}],
+         "turn": 0, "rolls": {}, "result": None, "done": False, "at": now}
+    DICE_GAMES[gid] = g
+    await message.answer(_dice_text(g), reply_markup=_dice_kb(gid, g))
+
+
+async def dice_callback(cb: CallbackQuery, bot: Bot, op: str, gid: str):
+    if op == "new":
+        await cb.answer("برای بازی تازه /dice بزن 🎲", show_alert=True)
+        return
+    g = DICE_GAMES.get(gid)
+    if g is None or time.monotonic() - g["at"] > DICE_TTL:
+        await cb.answer("این بازی تموم شده. /dice رو دوباره بزن.", show_alert=True)
+        return
+    uid = cb.from_user.id
+    if op == "join":
+        if any(p["id"] == uid for p in g["players"]):
+            await cb.answer("تو توی بازی هستی 🙂")
+            return
+        if len(g["players"]) >= 2:
+            await cb.answer("بازی پره.")
+            return
+        g["players"].append({"id": uid, "name": cb.from_user.first_name or "بازیکن"})
+        g["at"] = time.monotonic()
+        await cb.answer("پیوستی! 🎉")
+        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
+        return
+    if op == "roll":
+        if len(g["players"]) < 2:
+            await cb.answer("هنوز نفر دوم نیومده.")
+            return
+        if uid != g["players"][g["turn"]]["id"]:
+            await cb.answer("نوبت اون یکی‌ه 🙂")
+            return
+        if uid in g["rolls"]:
+            await cb.answer()
+            return
+        await cb.answer()
+        g["result"] = None
+        dice = await bot.send_dice(g["chat"], emoji="🎲")
+        g["rolls"][uid] = dice.dice.value
+        g["at"] = time.monotonic()
+        if len(g["rolls"]) == 1:
+            g["turn"] = 1 - g["turn"]
+        else:
+            a, b = g["players"]
+            ra, rb = g["rolls"][a["id"]], g["rolls"][b["id"]]
+            if ra == rb:
+                g["result"] = f"🤝 مساوی شد ({ra} و {rb})! دوباره بندازین."
+                g["rolls"] = {}
+                g["turn"] = 0
+            else:
+                win = a if ra > rb else b
+                g["result"] = f"🏆 برنده: <b>{esc(win['name'])}</b> ({max(ra, rb)} در برابر {min(ra, rb)})"
+                g["done"] = True
+        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
 
 
 # ---------- اجرا ----------
