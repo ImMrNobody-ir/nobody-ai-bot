@@ -2065,6 +2065,10 @@ def help_text():
         "• /translate ← ریپلای روی پیام، ترجمه‌ش\n"
         "• /quiz موضوع ← معلم خصوصی (/endquiz ← پایان)\n"
         "• /enhance ← عکس رو بفرست یا ریپلای کن، کیفیتش بالا می‌ره\n"
+        "• /rewrite [رسمی|خودمونی|کوتاه] متن ← بازنویسی یا غلط‌گیری متن\n"
+        "• /fixcode کد یا خطا ← علت خطا و نسخه‌ی درست\n"
+        "• /flash ← خلاصه و فلش‌کارت از متن یا فایل اخیرت\n"
+        "• /voicereply ← روشن/خاموش کردن جواب صوتی\n"
         f"• /image توضیح ← ساخت عکس ({cfg('image_cost', IMAGE_TOKEN_COST)} توکن، {cfg('image_weekly', IMAGE_WEEKLY_LIMIT)} بار در هفته)\n"
         "• /profile ← پروفایلت: پلن، توکن و وضعیت\n"
         "• /prices ← نرخ دلار، یورو و طلا\n"
@@ -3357,6 +3361,243 @@ async def handle_payment_decision(cb: CallbackQuery, bot: Bot, approve: bool, pi
     await cb.message.answer(f"رسید #{pid}: {status}")
 
 
+# ---------- ابزارهای هوش مصنوعی: بازنویسی، رفع خطای کد، فلش‌کارت، جواب صوتی ----------
+def _cmd_arg(message: Message) -> str:
+    """متن بعد از دستور، یا متن پیامی که بهش ریپلای شده."""
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        return parts[1].strip()
+    if message.reply_to_message:
+        return (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+    return ""
+
+
+async def ai_once(message: Message, bot: Bot, system: str, user_text: str) -> str | None:
+    """یه درخواست تک‌مرحله‌ای به هوش مصنوعی. توکن می‌گیره و اگه جوابی نیومد برمی‌گردونه."""
+    user = message.from_user
+    kind = None
+    if not is_admin(user.id):
+        kind = spend_credit(user.id)
+        if kind is None:
+            await message.answer(f"🪫 توکنت تموم شده. {reset_in_text(user.id)} دوباره {window_total(user.id)} توکن می‌گیری.")
+            return None
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user_text}]
+    ctx = {"user_id": user.id, "chat_id": message.chat.id, "is_admin": is_admin(user.id), "bot": bot}
+    answer = ""
+    try:
+        answer = (await asyncio.wait_for(run_agent(msgs, ctx, NullUI()), timeout=90) or "").strip()
+    except Exception:
+        log.exception("ai_once failed")
+    if not answer:
+        if kind:
+            refund_credit(user.id, kind)
+        await message.answer("⚠️ جوابی نگرفتم. یه کم بعد دوباره امتحان کن.")
+        return None
+    db_run("UPDATE users SET msg_count = msg_count + 1 WHERE id=?", (user.id,))
+    return answer
+
+
+STYLE_HINTS = {
+    "رسمی": "رسمی و محترمانه",
+    "خودمونی": "خودمونی و صمیمی",
+    "کوتاه": "کوتاه‌تر و مختصرتر",
+}
+
+
+@router.message(Command("rewrite"))
+async def cmd_rewrite(message: Message, bot: Bot):
+    """/rewrite [رسمی|خودمونی|کوتاه] متن  ← یا روی یه پیام ریپلای کن. بدون سبک: غلط‌ها اصلاح میشن."""
+    raw = _cmd_arg(message)
+    if not raw:
+        await message.answer("متنی بده یا روی یه پیام ریپلای کن. مثلاً: /rewrite رسمی متن")
+        return
+    style = None
+    first, _, rest = raw.partition(" ")
+    if first in STYLE_HINTS and rest.strip():
+        style, raw = STYLE_HINTS[first], rest.strip()
+    instruction = (f"متن رو به سبک {style} بازنویسی کن." if style
+                   else "غلط‌های املایی و نگارشی متن رو اصلاح کن و معنی رو عوض نکن.")
+    system = ("تو ویرایشگر متن هستی. زبان متن رو نگه دار (فارسی بمونه فارسی). "
+              + instruction + " فقط خود متن نهایی رو بده، بدون توضیح اضافه.")
+    answer = await ai_once(message, bot, system, raw)
+    if answer:
+        await message.answer(esc(answer[:3800]))
+
+
+@router.message(Command("fixcode"))
+async def cmd_fixcode(message: Message, bot: Bot):
+    """/fixcode کد یا خطا  ← یا روی پیام کد ریپلای کن. علت خطا و نسخه‌ی اصلاح‌شده رو می‌ده."""
+    raw = _cmd_arg(message)
+    if not raw:
+        await message.answer("کد یا متن خطا رو بفرست (یا روی پیامش ریپلای کن): /fixcode ...")
+        return
+    system = ("تو دستیار برنامه‌نویسی هستی. کد یا خطای داده‌شده رو بررسی کن و فارسی جواب بده:\n"
+              "1) علت خطا رو کوتاه توضیح بده\n"
+              "2) نسخه‌ی اصلاح‌شده‌ی کد رو داخل بلوک ``` بنویس\n"
+              "3) یه جمله بگو چطور از تکرارش جلوگیری کنه.")
+    answer = await ai_once(message, bot, system, raw)
+    if answer:
+        body = esc(answer[:3600])
+        body = re.sub(r"```[\w+-]*\n?(.*?)```", r"<pre>\1</pre>", body, flags=re.S)
+        await message.answer(body)
+
+
+@router.message(Command("flash"))
+async def cmd_flash(message: Message, bot: Bot):
+    """/flash  ← متن یا فایلی که اخیراً فرستادی رو به فلش‌کارت و خلاصه تبدیل می‌کنه. کارت‌ها با اسپویلر، جواب‌ها پنهان."""
+    raw = _cmd_arg(message)
+    if not raw:
+        doc = active_doc(message.from_user.id)
+        raw = doc[1] if doc else ""
+    if not raw:
+        await message.answer("اول یه متن یا فایل بفرست، بعد /flash بزن (یا روی متن ریپلای کن).")
+        return
+    system = ("از متن داده‌شده فارسی کار کن:\n"
+              "- اول یه خط با شروع «خلاصه:» و حداکثر ۳ جمله‌ی خلاصه\n"
+              "- بعد حداکثر ۱۰ فلش‌کارت، هر کدوم یه خط به شکل: سؤال | جواب\n"
+              "فقط همین قالب رو بده.")
+    answer = await ai_once(message, bot, system, raw[:12000])
+    if not answer:
+        return
+    summary, cards = "", []
+    for line in answer.splitlines():
+        line = line.strip().lstrip("-•*0123456789.) ").strip()
+        if line.startswith("خلاصه:"):
+            summary = line[len("خلاصه:"):].strip()
+        elif "|" in line:
+            q, _, a = line.partition("|")
+            if q.strip() and a.strip():
+                cards.append(f"🃏 <b>{esc(q.strip())}</b>\n<tg-spoiler>{esc(a.strip())}</tg-spoiler>")
+    out = []
+    if summary:
+        out.append(f"📝 <b>خلاصه</b>\n{esc(summary)}")
+    out += cards[:10] or ["⚠️ فلش‌کارتی ساخته نشد."]
+    await message.answer("\n\n".join(out)[:3900])
+
+
+def _tts_bytes(text: str) -> bytes:
+    from gtts import gTTS  # کتابخونه‌ی اختیاری؛ اگه نصب نباشه فقط جواب صوتی غیرفعال می‌شه
+    buf = io.BytesIO()
+    gTTS(text=text[:800], lang="fa").write_to_fp(buf)
+    return buf.getvalue()
+
+
+async def send_voice_reply(message: Message, text: str):
+    try:
+        data = await asyncio.to_thread(_tts_bytes, text)
+        await message.answer_voice(BufferedInputFile(data, filename="reply.mp3"))
+    except Exception:
+        log.warning("voice reply failed", exc_info=True)
+
+
+@router.message(Command("voicereply"))
+async def cmd_voicereply(message: Message):
+    """/voicereply  ← روشن/خاموش کردن جواب صوتی برای جواب‌های کوتاه گفتگو."""
+    key = f"voice_reply_{message.from_user.id}"
+    now_on = get_setting(key, "0") != "1"
+    set_setting(key, "1" if now_on else "0")
+    await message.answer("🔊 جواب صوتی روشن شد. جواب‌های کوتاه برات ویس هم می‌فرستم." if now_on
+                         else "🔇 جواب صوتی خاموش شد.")
+
+
+# ---------- بازی تاس دونفره ----------
+DICE_GAMES: dict[str, dict] = {}  # gid -> وضعیت بازی (توی حافظه؛ با ری‌استارت پاک می‌شه)
+DICE_TTL = 1800  # ثانیه
+
+
+def _dice_text(g) -> str:
+    lines = ["🎲 <b>بازی تاس دونفره</b>", ""]
+    colors = ["🟣", "🟢"]
+    for i, p in enumerate(g["players"]):
+        roll = g["rolls"].get(p["id"])
+        mark = f" → <b>{roll}</b>" if roll else ""
+        lines.append(f"{colors[i]} {esc(p['name'])}{mark}")
+    if len(g["players"]) < 2:
+        lines.append("\nمنتظر نفر دوم… روی «🙋 بپیوند» بزن")
+    elif g.get("result"):
+        lines.append("\n" + g["result"])
+    else:
+        cur = g["players"][g["turn"]]
+        lines.append(f"\nنوبت {esc(cur['name'])} 👇")
+    return "\n".join(lines)
+
+
+def _dice_kb(gid: str, g):
+    if g.get("done"):
+        return InlineKeyboardMarkup(inline_keyboard=[[btn("🔁 بازی تازه", "dice:new", "success")]])
+    if len(g["players"]) < 2:
+        return InlineKeyboardMarkup(inline_keyboard=[[btn("🙋 بپیوند", f"dice:join:{gid}", "success")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("🎲 بنداز", f"dice:roll:{gid}", "success")]])
+
+
+@router.message(Command("dice"))
+async def cmd_dice(message: Message):
+    if not feature_on("dice"):
+        await message.answer(FEATURE_OFF_TEXT)
+        return
+    now = time.monotonic()
+    for old_gid in [k for k, v in DICE_GAMES.items() if now - v["at"] > DICE_TTL]:
+        DICE_GAMES.pop(old_gid, None)
+    gid = uuid.uuid4().hex[:8]
+    me = message.from_user
+    g = {"chat": message.chat.id, "players": [{"id": me.id, "name": me.first_name or "بازیکن"}],
+         "turn": 0, "rolls": {}, "result": None, "done": False, "at": now}
+    DICE_GAMES[gid] = g
+    await message.answer(_dice_text(g), reply_markup=_dice_kb(gid, g))
+
+
+async def dice_callback(cb: CallbackQuery, bot: Bot, op: str, gid: str):
+    if op == "new":
+        await cb.answer("برای بازی تازه /dice بزن 🎲", show_alert=True)
+        return
+    g = DICE_GAMES.get(gid)
+    if g is None or time.monotonic() - g["at"] > DICE_TTL:
+        await cb.answer("این بازی تموم شده. /dice رو دوباره بزن.", show_alert=True)
+        return
+    uid = cb.from_user.id
+    if op == "join":
+        if any(p["id"] == uid for p in g["players"]):
+            await cb.answer("تو توی بازی هستی 🙂")
+            return
+        if len(g["players"]) >= 2:
+            await cb.answer("بازی پره.")
+            return
+        g["players"].append({"id": uid, "name": cb.from_user.first_name or "بازیکن"})
+        g["at"] = time.monotonic()
+        await cb.answer("پیوستی! 🎉")
+        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
+        return
+    if op == "roll":
+        if len(g["players"]) < 2:
+            await cb.answer("هنوز نفر دوم نیومده.")
+            return
+        if uid != g["players"][g["turn"]]["id"]:
+            await cb.answer("نوبت اون یکی‌ه 🙂")
+            return
+        if uid in g["rolls"]:
+            await cb.answer()
+            return
+        await cb.answer()
+        g["result"] = None
+        dice = await bot.send_dice(g["chat"], emoji="🎲")
+        g["rolls"][uid] = dice.dice.value
+        g["at"] = time.monotonic()
+        if len(g["rolls"]) == 1:
+            g["turn"] = 1 - g["turn"]
+        else:
+            a, b = g["players"]
+            ra, rb = g["rolls"][a["id"]], g["rolls"][b["id"]]
+            if ra == rb:
+                g["result"] = f"🤝 مساوی شد ({ra} و {rb})! دوباره بندازین."
+                g["rolls"] = {}
+                g["turn"] = 0
+            else:
+                win = a if ra > rb else b
+                g["result"] = f"🏆 برنده: <b>{esc(win['name'])}</b> ({max(ra, rb)} در برابر {min(ra, rb)})"
+                g["done"] = True
+        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
+
+
 # ---------- چت با ایجنت (پیوی و گروه) ----------
 @router.message(F.text)
 async def chat(message: Message, bot: Bot):
@@ -3813,6 +4054,8 @@ async def handle_question(message: Message, bot: Bot, text: str, photo=None, doc
         if used:
             shown_answer = f"{answer}\n\n🤖 {used}"
     await ui.finish(shown_answer, feedback_kb(fid))
+    if answer and len(answer) <= 900 and get_setting(f"voice_reply_{user.id}", "0") == "1":
+        asyncio.create_task(send_voice_reply(message, answer))
     if ctx.get("weather"):
         await send_weather_card(message, ctx["weather"])
 
@@ -3929,104 +4172,6 @@ async def inline_answer(q: InlineQuery, bot: Bot):
         return
 
     await q.answer([_article("🤖 " + answer[:60], answer[:100], answer)], cache_time=0, is_personal=True)
-
-
-# ---------- بازی تاس دونفره ----------
-DICE_GAMES: dict[str, dict] = {}  # gid -> وضعیت بازی (توی حافظه؛ با ری‌استارت پاک می‌شه)
-DICE_TTL = 1800  # ثانیه
-
-
-def _dice_text(g) -> str:
-    lines = ["🎲 <b>بازی تاس دونفره</b>", ""]
-    colors = ["🟣", "🟢"]
-    for i, p in enumerate(g["players"]):
-        roll = g["rolls"].get(p["id"])
-        mark = f" → <b>{roll}</b>" if roll else ""
-        lines.append(f"{colors[i]} {esc(p['name'])}{mark}")
-    if len(g["players"]) < 2:
-        lines.append("\nمنتظر نفر دوم… روی «🙋 بپیوند» بزن")
-    elif g.get("result"):
-        lines.append("\n" + g["result"])
-    else:
-        cur = g["players"][g["turn"]]
-        lines.append(f"\nنوبت {esc(cur['name'])} 👇")
-    return "\n".join(lines)
-
-
-def _dice_kb(gid: str, g):
-    if g.get("done"):
-        return InlineKeyboardMarkup(inline_keyboard=[[btn("🔁 بازی تازه", "dice:new", "success")]])
-    if len(g["players"]) < 2:
-        return InlineKeyboardMarkup(inline_keyboard=[[btn("🙋 بپیوند", f"dice:join:{gid}", "success")]])
-    return InlineKeyboardMarkup(inline_keyboard=[[btn("🎲 بنداز", f"dice:roll:{gid}", "success")]])
-
-
-@router.message(Command("dice"))
-async def cmd_dice(message: Message):
-    if not feature_on("dice"):
-        await message.answer(FEATURE_OFF_TEXT)
-        return
-    now = time.monotonic()
-    for old_gid in [k for k, v in DICE_GAMES.items() if now - v["at"] > DICE_TTL]:
-        DICE_GAMES.pop(old_gid, None)
-    gid = uuid.uuid4().hex[:8]
-    me = message.from_user
-    g = {"chat": message.chat.id, "players": [{"id": me.id, "name": me.first_name or "بازیکن"}],
-         "turn": 0, "rolls": {}, "result": None, "done": False, "at": now}
-    DICE_GAMES[gid] = g
-    await message.answer(_dice_text(g), reply_markup=_dice_kb(gid, g))
-
-
-async def dice_callback(cb: CallbackQuery, bot: Bot, op: str, gid: str):
-    if op == "new":
-        await cb.answer("برای بازی تازه /dice بزن 🎲", show_alert=True)
-        return
-    g = DICE_GAMES.get(gid)
-    if g is None or time.monotonic() - g["at"] > DICE_TTL:
-        await cb.answer("این بازی تموم شده. /dice رو دوباره بزن.", show_alert=True)
-        return
-    uid = cb.from_user.id
-    if op == "join":
-        if any(p["id"] == uid for p in g["players"]):
-            await cb.answer("تو توی بازی هستی 🙂")
-            return
-        if len(g["players"]) >= 2:
-            await cb.answer("بازی پره.")
-            return
-        g["players"].append({"id": uid, "name": cb.from_user.first_name or "بازیکن"})
-        g["at"] = time.monotonic()
-        await cb.answer("پیوستی! 🎉")
-        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
-        return
-    if op == "roll":
-        if len(g["players"]) < 2:
-            await cb.answer("هنوز نفر دوم نیومده.")
-            return
-        if uid != g["players"][g["turn"]]["id"]:
-            await cb.answer("نوبت اون یکی‌ه 🙂")
-            return
-        if uid in g["rolls"]:
-            await cb.answer()
-            return
-        await cb.answer()
-        g["result"] = None
-        dice = await bot.send_dice(g["chat"], emoji="🎲")
-        g["rolls"][uid] = dice.dice.value
-        g["at"] = time.monotonic()
-        if len(g["rolls"]) == 1:
-            g["turn"] = 1 - g["turn"]
-        else:
-            a, b = g["players"]
-            ra, rb = g["rolls"][a["id"]], g["rolls"][b["id"]]
-            if ra == rb:
-                g["result"] = f"🤝 مساوی شد ({ra} و {rb})! دوباره بندازین."
-                g["rolls"] = {}
-                g["turn"] = 0
-            else:
-                win = a if ra > rb else b
-                g["result"] = f"🏆 برنده: <b>{esc(win['name'])}</b> ({max(ra, rb)} در برابر {min(ra, rb)})"
-                g["done"] = True
-        await safe_edit(cb.message, _dice_text(g), _dice_kb(gid, g))
 
 
 # ---------- اجرا ----------
