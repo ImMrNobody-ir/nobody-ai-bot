@@ -5,3 +5,4 @@ Pillow>=10.1
 arabic-reshaper>=3.0
 python-bidi>=0.4.2
 pypdf>=4.0
+gTTS>=2.5
