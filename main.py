@@ -1232,22 +1232,23 @@ async def run_agent(msgs, ctx, ui):
 LONG_ANSWER = 500
 
 
-THINK_FRAMES = [
-    ("✨", "دارم فکر می‌کنم"),
-    ("🔍", "دارم می‌گردم"),
-    ("🧩", "دارم جواب رو می‌چینم"),
-    ("✍️", "دارم می‌نویسم"),
-]
+THINK_LABELS = ["دارم فکر می‌کنم", "دارم می‌گردم", "دارم جواب رو می‌چینم", "دارم می‌نویسم"]
+SCAN_CELLS = 5
 
 
 async def _think_loop(msg: Message):
-    """نقطه‌ها هر ۱.۵ ثانیه عوض می‌شن و متن هر ~۴.۵ ثانیه. تا اولین تیکه‌ی جواب ادامه داره."""
+    """یه نوار اسکن رفت‌وبرگشت می‌کنه (هر ~۰.۹ ثانیه) و برچسب هر ~۳.۶ ثانیه عوض می‌شه. تا اولین تیکه‌ی جواب ادامه داره."""
     tick = 0
+    period = 2 * (SCAN_CELLS - 1)
     while True:
-        icon, label = THINK_FRAMES[(tick // 3) % len(THINK_FRAMES)]
-        await safe_edit(msg, f"{icon} <i>{label}{'.' * (tick % 3 + 1)}</i>")
+        pos = tick % period
+        if pos >= SCAN_CELLS:
+            pos = period - pos  # برگشت
+        bar = "".join("▰" if i == pos else "▱" for i in range(SCAN_CELLS))
+        label = THINK_LABELS[(tick // 4) % len(THINK_LABELS)]
+        await safe_edit(msg, f"▸ <i>{label}…</i>  <code>{bar}</code>")
         tick += 1
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.9)
 
 
 class ReplyUI:
@@ -2109,17 +2110,31 @@ async def show_user(cb: CallbackQuery, uid: int):
 
 
 # ---------- دستورات ----------
+_SCRAMBLE_GLYPHS = "01/#$%&*+=?▓░▒"
+
+
+def _scramble_frames(target: str, steps: int = 6) -> list[str]:
+    """فریم‌های «خوانا شدن» متن: حروف به‌ترتیب از نویز بیرون میان."""
+    frames = []
+    for k in range(steps):
+        revealed = round(len(target) * (k + 1) / steps)
+        noise = "".join(ch if i < revealed else random.choice(_SCRAMBLE_GLYPHS)
+                        for i, ch in enumerate(target))
+        frames.append(f"<b>{noise}</b>▌")
+    return frames
+
+
 async def start_intro(message: Message):
     """انیمیشن کوتاه قبل از منو: اسم برند تایپ می‌شه و بعد پیام پاک می‌شه. خطا = بی‌صدا رد شدن."""
     msg = None
     try:
         msg = await message.answer("▫️")
-        for frame in ("<b>nob</b>▌", "<b>nobody</b>▌"):
-            await asyncio.sleep(0.15)
+        for frame in _scramble_frames("nobody"):
+            await asyncio.sleep(0.12)
             await msg.edit_text(frame)
-        await asyncio.sleep(0.15)
-        await msg.edit_text("✨ <i>خوش اومدی…</i>")
         await asyncio.sleep(0.2)
+        await msg.edit_text("✨ <i>خوش اومدی…</i>")
+        await asyncio.sleep(0.25)
     except Exception:
         log.debug("start intro skipped", exc_info=True)
     finally:
