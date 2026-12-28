@@ -1477,45 +1477,53 @@ async def _avatar(bot: Bot, user, size: int):
     return out
 
 
+def _render_user_banner(avatar, daily, total, first_name) -> bytes:
+    """بنر شخصی رو می‌سازه. سنگینه، پس از user_banner توی thread اجرا می‌شه."""
+    W, H = 1280, 640
+    canvas = _background(W, H)
+    card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(card).rounded_rectangle(
+        (60, 60, W - 60, H - 60), radius=48,
+        fill=(15, 11, 30, 150), outline=(255, 255, 255, 40), width=2,
+    )
+    canvas = Image.alpha_composite(canvas, card)
+
+    cx, cy, r = 960, 320, 150
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((cx - r - 26, cy - r - 26, cx + r + 26, cy + r + 26),
+                                 fill=(244, 114, 182, 160))
+    canvas = Image.alpha_composite(canvas, glow.filter(ImageFilter.GaussianBlur(18)))
+    ring = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(ring).ellipse((cx - r - 12, cy - r - 12, cx + r + 12, cy + r + 12),
+                                 fill=(244, 114, 182, 255))
+    canvas = Image.alpha_composite(canvas, ring)
+    canvas.alpha_composite(avatar, (cx - r, cy - r))
+
+    name = (first_name or "دوست")[:18]
+    draw = ImageDraw.Draw(canvas)
+    draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
+    _draw_heading(draw, (110, 285), f"سلام {name}", f"Hi {name}", 66, (196, 181, 253, 255),
+                  max_w=640)
+    draw.text((110, 380), _t(f"{daily} از {total} توکن",
+                             f"{daily} of {total} tokens today"), font=_font(40),
+              fill=(255, 255, 255, 235))
+    draw.text((110, 460), _t("هوش مصنوعی، ابزار و کارهای خودکار",
+                             "AI chat, tools and automated tasks"), font=_font(34),
+              fill=(255, 255, 255, 170))
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "PNG")
+    return buf.getvalue()
+
+
 async def user_banner(bot: Bot, user):
     """بنر شخصی کاربر با عکس پروفایل، اسم و توکن‌های امروزش. اگه ساخته نشد None برمی‌گردونه."""
     try:
-        W, H = 1280, 640
-        canvas = _background(W, H)
-        card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(card).rounded_rectangle(
-            (60, 60, W - 60, H - 60), radius=48,
-            fill=(15, 11, 30, 150), outline=(255, 255, 255, 40), width=2,
-        )
-        canvas = Image.alpha_composite(canvas, card)
-
-        cx, cy, r = 960, 320, 150
-        glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(glow).ellipse((cx - r - 26, cy - r - 26, cx + r + 26, cy + r + 26),
-                                     fill=(244, 114, 182, 160))
-        canvas = Image.alpha_composite(canvas, glow.filter(ImageFilter.GaussianBlur(18)))
-        ring = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(ring).ellipse((cx - r - 12, cy - r - 12, cx + r + 12, cy + r + 12),
-                                     fill=(244, 114, 182, 255))
-        canvas = Image.alpha_composite(canvas, ring)
-        canvas.alpha_composite(await _avatar(bot, user, 2 * r), (cx - r, cy - r))
-
+        avatar = await _avatar(bot, user, 300)
         daily, _bonus = credits_info(user.id)
-        name = (user.first_name or "دوست")[:18]
-        draw = ImageDraw.Draw(canvas)
-        draw.text((110, 130), "nobody", font=_font(118), fill=(255, 255, 255, 255))
-        _draw_heading(draw, (110, 285), f"سلام {name}", f"Hi {name}", 66, (196, 181, 253, 255),
-                      max_w=640)
-        draw.text((110, 380), _t(f"{daily} از {window_total(user.id)} توکن",
-                                 f"{daily} of {window_total(user.id)} tokens today"), font=_font(40),
-                  fill=(255, 255, 255, 235))
-        draw.text((110, 460), _t("هوش مصنوعی، ابزار و کارهای خودکار",
-                                 "AI chat, tools and automated tasks"), font=_font(34),
-                  fill=(255, 255, 255, 170))
-
-        buf = io.BytesIO()
-        canvas.convert("RGB").save(buf, "PNG")
-        return BufferedInputFile(buf.getvalue(), filename="welcome.png")
+        total = window_total(user.id)
+        data = await asyncio.to_thread(_render_user_banner, avatar, daily, total, user.first_name or "")
+        return BufferedInputFile(data, filename="welcome.png")
     except Exception:
         log.exception("user banner failed")
         return None
@@ -2158,6 +2166,14 @@ def user_welcome_text(user, theme=None) -> str:
                                img_cost=cfg("image_cost", IMAGE_TOKEN_COST))
 
 
+async def _delete_quiet(bot: Bot, chat_id: int, message_id: int):
+    """پاک کردن پیام بی‌صدا؛ اگه پیام قبلاً پاک شده یا خیلی قدیمیه، مهم نیست."""
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except Exception as e:
+        log.debug("old menu delete skipped: %s", e)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     upsert_user(message.from_user)
@@ -2177,8 +2193,9 @@ async def cmd_start(message: Message):
         theme = rotate_theme(message.from_user.id)
         uid = message.from_user.id
         welcome = user_welcome_text(message.from_user, theme)
+        banner_task = asyncio.create_task(user_banner(message.bot, message.from_user))
         await start_intro(message)
-        banner = await user_banner(message.bot, message.from_user)
+        banner = await banner_task
         private = message.chat.type == "private"
         old = db_run("SELECT menu_msg FROM users WHERE id=?", (uid,), "one") if private else None
         sent = None
@@ -2196,10 +2213,7 @@ async def cmd_start(message: Message):
             # منوی جدید ثبت می‌شه و قدیمی بعد از ارسال جدید پاک می‌شه تا اگه ارسال شکست خورد، منو از دست نره
             db_exec("UPDATE users SET menu_msg=? WHERE id=?", (sent.message_id, uid))
             if old and old["menu_msg"] and old["menu_msg"] != sent.message_id:
-                try:
-                    await message.bot.delete_message(message.chat.id, old["menu_msg"])
-                except Exception as e:  # پیام قبلاً پاک شده یا بیشتر از ۴۸ ساعت گذشته
-                    log.debug("old menu delete skipped: %s", e)
+                asyncio.create_task(_delete_quiet(message.bot, message.chat.id, old["menu_msg"]))
 
 
 @router.message(Command("admin"))
