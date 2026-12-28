@@ -282,6 +282,26 @@ def feature_for_message(message: Message, cur_state) -> str | None:
     return "chat"
 
 
+class SlowLogMiddleware(BaseMiddleware):
+    """هر آپدیتی که بیشتر از ۳ ثانیه طول بکشه با نوعش لاگ می‌شه (بدون متن کاربر)."""
+
+    async def __call__(self, handler, event, data):
+        t0 = time.monotonic()
+        try:
+            return await handler(event, data)
+        finally:
+            dt = time.monotonic() - t0
+            if dt > 3:
+                kind = "other"
+                if event.callback_query:
+                    kind = "callback:" + (event.callback_query.data or "").split(":", 1)[0]
+                elif event.message:
+                    m = event.message
+                    kind = ("photo" if m.photo else "document" if m.document
+                            else "voice" if m.voice else "text")
+                log.warning("slow update %.1fs kind=%s", dt, kind)
+
+
 class PowerMiddleware(BaseMiddleware):
     """وقتی ربات یا یه قابلیت خاموشه، کاربرهای عادی جواب نمی‌گیرن. سازنده همیشه کار می‌کنه."""
 
@@ -577,6 +597,8 @@ def reset_in_text(uid) -> str:
 def credits_info(uid):
     ensure_credits(uid)
     r = db_run("SELECT daily_left, bonus FROM users WHERE id=?", (uid,), "one")
+    if r is None:
+        return 0, 0
     return r["daily_left"], r["bonus"]
 
 
@@ -1777,20 +1799,34 @@ async def send_screen(message: Message, text, markup):
         await message.answer_photo(photo=media, caption=text, reply_markup=markup)
 
 
+_banner_fid = None  # file_id بنر پیش‌فرض؛ بعد از اولین آپلود دیگه دوباره فرستاده نمی‌شه
+
+
 async def edit_screen(cb: CallbackQuery, text, markup, photo=None):
     """صفحه‌ی فعلی را ویرایش می‌کند. photo=None یعنی بنر پیش‌فرض."""
+    global _banner_fid
     msg = cb.message
-    media = photo or banner_input()
-    try:
-        if media is None:
-            await msg.edit_text(text, reply_markup=markup)
-        elif msg.photo:
-            await msg.edit_media(InputMediaPhoto(media=media, caption=text), reply_markup=markup)
-        else:
-            await msg.delete()
-            await msg.answer_photo(photo=media, caption=text, reply_markup=markup)
-    except Exception as e:  # مثلا "message is not modified"
-        log.warning("edit_screen: %s", e)
+    use_default = photo is None
+    for attempt in range(2):
+        media = photo or _banner_fid or banner_input()
+        try:
+            if media is None:
+                await msg.edit_text(text, reply_markup=markup)
+                return
+            if msg.photo:
+                res = await msg.edit_media(InputMediaPhoto(media=media, caption=text), reply_markup=markup)
+            else:
+                await msg.delete()
+                res = await msg.answer_photo(photo=media, caption=text, reply_markup=markup)
+            if use_default and isinstance(res, Message) and res.photo:
+                _banner_fid = res.photo[-1].file_id
+            return
+        except Exception as e:  # مثلا "message is not modified"
+            if use_default and _banner_fid and attempt == 0 and "not modified" not in str(e):
+                _banner_fid = None  # شاید file_id خراب شده؛ یه بار دیگه با آپلود تازه امتحان کن
+                continue
+            log.warning("edit_screen: %s", e)
+            return
 
 
 async def safe_edit(msg: Message, text, markup=None):
@@ -3866,6 +3902,7 @@ async def main():
     dp.callback_query.outer_middleware(PowerMiddleware())
     dp.inline_query.outer_middleware(PowerMiddleware())
     dp.message.outer_middleware(ReactMiddleware())
+    dp.update.outer_middleware(SlowLogMiddleware())
     dp.include_router(router)
     await dp.start_polling(BOT)
 
